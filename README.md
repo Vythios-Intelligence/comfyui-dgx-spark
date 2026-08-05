@@ -18,20 +18,34 @@ This project provides a ready-to-use Docker infrastructure for running ComfyUI �
 
 - **CUDA 13.0** — base image `nvcr.io/nvidia/cuda:13.0.2-devel-ubuntu24.04`
 - **Python 3.12** — modern Python version from Ubuntu 24.04
-- **onnxruntime-gpu** — built from source for CUDA 13.0 compatibility
+- **onnxruntime-gpu** — CUDA 13.0 wheel (prebuilt if present, else built from source)
 - **Automatic dependency management** — installation and updates on each startup
 - **Custom nodes support** — automatic cloning and updating from a list
 - **Persistent storage** — models, caches, and data are preserved between restarts
-- **Custom wheels** — self-built wheels are used for CUDA 13.0 compatibility and stored for reuse
+- **Custom wheels** — self-built wheels for CUDA 13.0 / Python 3.12 / aarch64, reused across builds
 
 ### What is special here
 
-The most important part is the custom wheels built inside the Docker image. Currently:
+Stock PyPI often lacks working GPU wheels for this stack (**CUDA 13.0 + Python 3.12 + Linux aarch64**). This image builds or reuses platform-specific wheels and installs them into the mounted venv at startup.
 
-- **flash-attn** — installed from a pre-built wheel inside the image
-- **onnxruntime-gpu** — built for CUDA 13.0
+| Wheel | Why it exists |
+| --- | --- |
+| **flash-attn** / **flash-attn3** | Faster attention kernels; no reliable CUDA 13 / sm_121 PyPI wheel for Spark |
+| **onnxruntime-gpu** | ONNX on CUDA; dependency installs often reintroduce CPU-only `onnxruntime`, so the entrypoint reinstalls the GPU wheel last |
+| **sageattention** | Optional faster attention when `COMFY_CMDLINE_EXTRA` includes `--use-sage-attention` |
+| **decord** | Video decoding for workflows that need it; no usable PyPI wheel for Python 3.12 |
+| **comfy-aimdo** | Native `aimdo.so` for aarch64/CUDA 13 (PyPI can ship a stub). Used only if `FORCE_LOCAL_COMFY_AIMDO=true`; otherwise ComfyUI's requirements pin wins |
 
-If you do not want to rebuild, you can use the ready wheels from `SelfBuiltWheels/` (the container backs up built wheels there).
+**Wheel flow**
+
+```text
+DGX-Spark-WheelsBuilder/Wheels/   →  build-time input (COPY into image as /opt/prebuilt-wheels)
+Dockerfile /opt/<pkg>/*.whl       →  baked into the image (prebuilt if compatible, else compiled)
+entrypoint.sh                     →  pip-installs into the venv, then backs up to SelfBuiltWheels/
+SelfBuiltWheels/                  →  host backup mount (not auto-fed into the next build)
+```
+
+To skip a long compile on the next `docker compose build`, copy matching wheels from `SelfBuiltWheels/` into `DGX-Spark-WheelsBuilder/Wheels/` (same subdirs: `onnxruntime/`, `flash-attn/`, `flash-attn3/`, `sageattention/`), or rebuild just those with [`DGX-Spark-WheelsBuilder/`](DGX-Spark-WheelsBuilder/README.md). `decord` and `comfy-aimdo` are always built in the main Dockerfile today.
 
 ## Quick Start
 
@@ -139,7 +153,7 @@ Creating `/srv/vythios/shared/comfy` may require elevated privileges if you do n
 docker compose build
 ```
 
-> ⚠️ **Note:** The first build may take a significant amount of time (30+ minutes) as onnxruntime-gpu is compiled from source. Pre-built wheels for DGX Spark are planned for the future to speed up this process.
+> ⚠️ **Note:** The first build can take a long time (often 30+ minutes) when compatible wheels are missing under `DGX-Spark-WheelsBuilder/Wheels/` — onnxruntime-gpu, flash-attn, and sageattention then compile from source. Populate that directory (or copy from `SelfBuiltWheels/` after a successful run) to skip those compiles.
 
 ### 5. Start
 
