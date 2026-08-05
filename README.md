@@ -53,19 +53,21 @@ git submodule update --init --recursive
 Create a `.env` file in the project root:
 
 ```dotenv
-UID=1000
-GID=1000
+UID=900
+GID=1001
 UPDATE_DEPS=true
 DISABLE_ALL_CUSTOM_NODES=false
+COMFY_DATA_ROOT=/srv/vythios/shared/comfy
 COMFY_SHM_SIZE=16g
 COMFY_ASSET_PROFILES=wananimate-preprocess
 COMFY_NODE_BLACKLIST=ComfyUI-SAM3
 ```
 
 **Parameters:**
-- `UID` — user ID (find with: `id -u`)
-- `GID` — group ID (find with: `id -g`)
+- `UID` — user ID for the container process (shared service account `comfy` is `900`)
+- `GID` — group ID for the container process (shared group `vythios` is `1001`)
 - `UPDATE_DEPS` — update ComfyUI and custom nodes on each startup (`true`/`false`)
+- `COMFY_DATA_ROOT` — host directory for models, user, input, output, and download caches (default: `/srv/vythios/shared/comfy`)
 - `COMFY_PORT` — web interface port (default: `8188`)
 - `COMFY_SHM_SIZE` — private `/dev/shm` size for the container (default: `16g`)
 - `DISABLE_ALL_CUSTOM_NODES` — disable all custom nodes by default (`true`/`false`)
@@ -78,11 +80,58 @@ COMFY_NODE_BLACKLIST=ComfyUI-SAM3
 
 Note: `UPDATE_DEPS=true` forces dependency updates inside the container, but it does **not** update this repo. Pull the repo separately with `git pull`.
 
-### 3. Create data directory
+### 3. Create data directory and shared-host bootstrap
+
+Create the host paths used by Compose:
 
 ```bash
-mkdir -p ../ComfyData/{models,user,input,output}
+mkdir -p "${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}"/{models,user,input,output,cache/{pip,huggingface,ultralytics}}
+mkdir -p venv
 ```
+
+`mkdir -p` is safe to re-run: it does not change ownership, mode, or ACLs on directories that already exist.
+
+For the shared `vythios` setup (multiple users, one ComfyUI service), bootstrap a dedicated service account and collaborative permissions once:
+
+```bash
+# Service account used by UID/GID in .env (skip if comfy already exists)
+sudo useradd \
+  --system \
+  --uid 900 \
+  --gid vythios \
+  --create-home \
+  --home-dir /var/lib/comfy \
+  --shell /usr/sbin/nologin \
+  --comment "ComfyUI service" \
+  comfy
+
+# Shared data root: setgid + sticky + default ACL for group vythios
+DATA_ROOT="${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}"
+sudo mkdir -p "${DATA_ROOT}"/{models,user,input,output,cache/{pip,huggingface,ultralytics}}
+sudo chown -R root:vythios "${DATA_ROOT}"
+sudo chmod -R 3775 "${DATA_ROOT}"
+sudo setfacl -R -m g:vythios:rwx,d:g:vythios:rwx "${DATA_ROOT}"
+```
+
+Expected layout:
+
+```text
+/srv/vythios/shared/comfy/                 root:vythios  3775 + default ACL
+├── models/
+├── user/
+├── input/
+├── output/
+└── cache/
+    ├── pip/
+    ├── huggingface/
+    └── ultralytics/
+```
+
+- `3775` = owner/group rwx, other r-x, **setgid** (inherit group `vythios`) + **sticky** (users can only delete their own files)
+- default ACL keeps new files group-writable even when umask would otherwise make them `644`
+- checkout-local `venv/` (and `ComfyUI/` / `custom_nodes/` when `UPDATE_DEPS=true`) must also be writable by group `vythios`; the entrypoint sets `umask 002` so container-created files stay group-collaborative
+
+Creating `/srv/vythios/shared/comfy` may require elevated privileges if you do not have write access to `/srv/vythios/shared`.
 
 ### 4. Build Docker image
 
@@ -232,8 +281,9 @@ COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ALLOWLIST=ComfyUI-WanVideoWrapper,ComfyUI-KJ
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `UID` | User ID for running the container | — |
-| `GID` | Group ID for running the container | — |
+| `UID` | User ID for running the container (`comfy` service account) | `900` |
+| `GID` | Group ID for running the container (`vythios`) | `1001` |
+| `COMFY_DATA_ROOT` | Host root for models, user, input, output, and download caches | `/srv/vythios/shared/comfy` |
 | `UPDATE_DEPS` | Update ComfyUI and custom nodes | `false` |
 | `COMFY_PORT` | Web interface port | `8188` |
 | `COMFY_SHM_SIZE` | Private shared-memory allocation for the container | `16g` |
@@ -252,29 +302,41 @@ COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ALLOWLIST=ComfyUI-WanVideoWrapper,ComfyUI-KJ
 
 | Container Path | Local Path | Description |
 |----------------|------------|-------------|
-| `/workspace/venv` | `./venv` | Python virtual environment |
-| `/workspace/pip_cache` | `./pip_cache` | pip cache |
-| `/workspace/cache/huggingface` | `./hf_cache` | Hugging Face cache |
-| `/workspace/cache/ultralytics` | `./ultralytics_cache` | YOLO cache |
+| `/workspace/venv` | `./venv` | Python virtual environment (checkout-local) |
+| `/workspace/pip_cache` | `${COMFY_DATA_ROOT}/cache/pip` | pip cache |
+| `/workspace/cache/huggingface` | `${COMFY_DATA_ROOT}/cache/huggingface` | Hugging Face cache |
+| `/workspace/cache/ultralytics` | `${COMFY_DATA_ROOT}/cache/ultralytics` | YOLO cache |
 | `/workspace/ComfyUI` | `./ComfyUI` | ComfyUI source code |
 | `/workspace/ComfyUI/custom_nodes` | `./custom_nodes` | Custom nodes |
-| `/workspace/ComfyUI/models` | `../ComfyData/models` | Models |
-| `/workspace/ComfyUI/user` | `../ComfyData/user` | User data |
-| `/workspace/ComfyUI/input` | `../ComfyData/input` | Input files |
-| `/workspace/ComfyUI/output` | `../ComfyData/output` | Output files |
+| `/workspace/ComfyUI/models` | `${COMFY_DATA_ROOT}/models` | Models |
+| `/workspace/ComfyUI/user` | `${COMFY_DATA_ROOT}/user` | User data |
+| `/workspace/ComfyUI/input` | `${COMFY_DATA_ROOT}/input` | Input files |
+| `/workspace/ComfyUI/output` | `${COMFY_DATA_ROOT}/output` | Output files |
 
-### Mounting folders one level above the repo
+### External data root
 
-The `../ComfyData/*` folders are mounted one level above the repo so user data (models, input/output, etc.) does not live in git and is not lost to accidental cleanup.
+User data (models, input/output) and download caches are mounted from `COMFY_DATA_ROOT` (default: `/srv/vythios/shared/comfy`) so they do not live in git and can be shared across checkouts. The Python `venv` stays checkout-local because it is path-sensitive. Override `COMFY_DATA_ROOT` in `.env` if you want a different host path.
+
+Recommended shared-host defaults:
+
+| Item | Value |
+|------|--------|
+| Service account | `comfy` (`UID=900`) |
+| Primary group | `vythios` (`GID=1001`) |
+| Data root mode | `3775` (`drwxrwsr-t`) owned `root:vythios` |
+| ACL | `g:vythios:rwx` and `d:g:vythios:rwx` on the data root |
+| Container umask | `002` (set in `entrypoint.sh`) |
+
+See [Create data directory and shared-host bootstrap](#3-create-data-directory-and-shared-host-bootstrap) for the one-time setup commands.
 
 The container uses a private `/dev/shm` allocation via `COMFY_SHM_SIZE` instead of `ipc: host`, following the same containment approach used in the main DGX Spark inference stack.
 
 ## Adding Models
 
-Place models in the appropriate subdirectories of `../ComfyData/models/`:
+Place models in the appropriate subdirectories of `${COMFY_DATA_ROOT}/models/`:
 
 ```
-ComfyData/models/
+$COMFY_DATA_ROOT/models/
 ├── checkpoints/      # Main models (SD 1.5, SDXL, Flux, etc.)
 ├── loras/            # LoRA models
 ├── controlnet/       # ControlNet models
@@ -337,9 +399,9 @@ Hugging Face approval is per repo. A token that works for the official Gemma rep
 
 When `COMFY_ASSET_PROFILES=wananimate-preprocess`, startup will create the detection-model directories and download the default example-workflow assets if they are missing:
 
-- `../ComfyData/models/detection/vitpose-l-wholebody.onnx`
-- `../ComfyData/models/detection/onnx/yolov10m.onnx`
-- `../ComfyData/models/sam2/sam2.1_hiera_base_plus.safetensors`
+- `$COMFY_DATA_ROOT/models/detection/vitpose-l-wholebody.onnx`
+- `$COMFY_DATA_ROOT/models/detection/onnx/yolov10m.onnx`
+- `$COMFY_DATA_ROOT/models/sam2/sam2.1_hiera_base_plus.safetensors`
 
 This keeps the bundled WanAnimate example workflows closer to turnkey on a fresh setup.
 
@@ -383,13 +445,18 @@ All 35 profiles currently pass both checks.
 ### Clearing caches
 
 ```bash
+DATA_ROOT="${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}"
+
 # Clear pip cache
-rm -rf pip_cache/*
+rm -rf "${DATA_ROOT}/cache/pip/"*
 
 # Clear HuggingFace cache
-rm -rf hf_cache/*
+rm -rf "${DATA_ROOT}/cache/huggingface/"*
 
-# Full venv reinstall
+# Clear Ultralytics cache
+rm -rf "${DATA_ROOT}/cache/ultralytics/"*
+
+# Full venv reinstall (checkout-local)
 rm -rf venv/*
 ```
 
@@ -400,13 +467,13 @@ Minimal:
 ```bash
 docker compose down
 rm -rf venv/*
-rm -rf pip_cache/*
+rm -rf "${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/cache/"*
 ```
 
 Fully (including downloaded models and user data):
 
 ```bash
-rm -rf ../ComfyData/*
+rm -rf "${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}"/*
 ```
 
 ### PyTorch version pin in entrypoint

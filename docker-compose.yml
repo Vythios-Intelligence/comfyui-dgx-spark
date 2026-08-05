@@ -10,22 +10,22 @@ services:
     ports:
       - "${COMFY_HOST_BIND:-127.0.0.1}:${COMFY_PORT:-8188}:${COMFY_PORT:-8188}"
     volumes:
-#     inner data, be careful not to wipe it with git clean. but it is not very important and can be reinited
+#     checkout-local venv (path-sensitive); keep beside the repo
       - ./venv:/workspace/venv
-      - ./pip_cache:/workspace/pip_cache
-      - ./hf_cache:/workspace/cache/huggingface
-      - ./ultralytics_cache:/workspace/cache/ultralytics
       - ./asset-profiles.json:/workspace/asset-profiles.json:ro
       - ./ComfyUI:/workspace/ComfyUI
       - ./custom_nodes:/workspace/ComfyUI/custom_nodes
       - ./SelfBuiltWheels:/workspace/SelfBuiltWheels
       - ./constraints.txt:/workspace/constraints.txt:ro
 
-#     comfy user data: models, templates, input and output. stored separately to protect from accidental deletion
-      - ../ComfyData/models:/workspace/ComfyUI/models
-      - ../ComfyData/user:/workspace/ComfyUI/user
-      - ../ComfyData/input:/workspace/ComfyUI/input
-      - ../ComfyData/output:/workspace/ComfyUI/output
+#     shared data + download caches (outside git; reusable across checkouts)
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/models:/workspace/ComfyUI/models
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/user:/workspace/ComfyUI/user
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/input:/workspace/ComfyUI/input
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/output:/workspace/ComfyUI/output
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/cache/pip:/workspace/pip_cache
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/cache/huggingface:/workspace/cache/huggingface
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/cache/ultralytics:/workspace/cache/ultralytics
     deploy:
       resources:
         reservations:

@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Keep container-created files group-writable for the shared data root / checkout.
+umask 002
+
 VENV_PATH="/workspace/venv"
 CONSTRAINTS_FILE="/workspace/constraints.txt"
 ASSET_BOOTSTRAP_HELPER="${COMFY_ASSET_BOOTSTRAP_HELPER:-/usr/local/bin/bootstrap_comfy_assets.sh}"
