@@ -27,16 +27,16 @@ If keys exist in the source model:
 
 ## Usage
 
-Run from any folder:
+Run from the repo root (or pass an absolute path to the script):
 
 ```bash
-python3 "/home/dr-vij/WorkProjects/ComfyDocker/models-cutter/split_safetensors_model.py" "/path/to/model.safetensors"
+python3 ./models-cutter/split_safetensors_model.py "/path/to/model.safetensors"
 ```
 
 If you are already in the model folder:
 
 ```bash
-python3 "/home/dr-vij/WorkProjects/ComfyDocker/models-cutter/split_safetensors_model.py" "./ltx-2.3-22b-distilled.safetensors"
+python3 /path/to/comfyui-dgx-spark/models-cutter/split_safetensors_model.py "./ltx-2.3-22b-distilled.safetensors"
 ```
 
 Optional flags:
@@ -51,8 +51,8 @@ Python environment must have:
 - `safetensors`
 - `torch`
 
-Example with Comfy venv Python:
+Example with the checkout-local Comfy venv Python:
 
 ```bash
-/home/dr-vij/WorkProjects/ComfyDocker/venv/bin/python "/home/dr-vij/WorkProjects/ComfyDocker/models-cutter/split_safetensors_model.py" "./ltx-2.3-22b-distilled.safetensors"
+./venv/bin/python ./models-cutter/split_safetensors_model.py "./ltx-2.3-22b-distilled.safetensors"
 ```

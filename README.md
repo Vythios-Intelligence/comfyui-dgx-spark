@@ -1,6 +1,6 @@
-# ComfyDocker
+# comfyui-dgx-spark
 
-Docker container for running [ComfyUI](https://github.com/Comfy-Org/ComfyUI) with NVIDIA CUDA 13.0 and GPU acceleration.
+Docker container for running [ComfyUI](https://github.com/Comfy-Org/ComfyUI) with NVIDIA CUDA 13.0 and GPU acceleration on NVIDIA DGX Spark.
 
 **Project version: 0.1**
 
@@ -8,7 +8,7 @@ Docker container for running [ComfyUI](https://github.com/Comfy-Org/ComfyUI) wit
 
 ## About
 
-**Disclaimer:** this is a strongly opinionated setup for my personal DGX Spark. Do whatever you want with it — I am sharing because DGX Spark is a new platform and I keep hunting for details myself.
+**Disclaimer:** this is a strongly opinionated setup for a shared DGX Spark host. Adapted from [dr-vij/DomfyUI-DGX-Spark-Docker-opinionated](https://github.com/dr-vij/DomfyUI-DGX-Spark-Docker-opinionated).
 
 This project provides a ready-to-use Docker infrastructure for running ComfyUI — a powerful node-based interface for Stable Diffusion and other generative models.
 
@@ -52,8 +52,8 @@ To skip a long compile on the next `docker compose build`, copy matching wheels 
 ### 1. Clone the repository
 
 ```bash
-git clone --recursive https://github.com/dr-vij/DomfyUI-DGX-Spark-Docker-opinionated.git
-cd ComfyDocker
+git clone --recursive https://github.com/Vythios-Intelligence/comfyui-dgx-spark.git
+cd comfyui-dgx-spark
 ```
 
 If the repository was already cloned without `--recursive`:
@@ -64,7 +64,13 @@ git submodule update --init --recursive
 
 ### 2. Create .env file
 
-Create a `.env` file in the project root:
+Copy the example env file and edit as needed:
+
+```bash
+cp .env.example .env
+```
+
+`.env.example` starts with:
 
 ```dotenv
 UID=900
@@ -72,10 +78,17 @@ GID=1001
 UPDATE_DEPS=true
 DISABLE_ALL_CUSTOM_NODES=false
 COMFY_DATA_ROOT=/srv/vythios/shared/comfy
-COMFY_SHM_SIZE=16g
-COMFY_ASSET_PROFILES=wananimate-preprocess
-COMFY_NODE_BLACKLIST=ComfyUI-SAM3
+#HF_TOKEN=hf_your_token_here
+#COMFY_PORT=8188
+#COMFY_HOST_BIND=127.0.0.1
+#COMFY_SHM_SIZE=16g
+#COMFY_ASSET_PROFILES=wananimate-preprocess
+#COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ENABLED=true
+#COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ALLOWLIST=ComfyUI-WanVideoWrapper,ComfyUI-KJNodes,ComfyUI-WanAnimatePreprocess,ComfyUI-qwenmultiangle
+#COMFY_NODE_BLACKLIST=ComfyUI-SAM3
 ```
+
+Uncomment and set optional variables when you need them (for example `COMFY_ASSET_PROFILES`, `COMFY_NODE_BLACKLIST`, or `HF_TOKEN` for gated downloads).
 
 **Parameters:**
 - `UID` — user ID for the container process (shared service account `comfy` is `900`)
@@ -83,6 +96,7 @@ COMFY_NODE_BLACKLIST=ComfyUI-SAM3
 - `UPDATE_DEPS` — update ComfyUI and custom nodes on each startup (`true`/`false`)
 - `COMFY_DATA_ROOT` — host directory for models, user, input, output, and download caches (default: `/srv/vythios/shared/comfy`)
 - `COMFY_PORT` — web interface port (default: `8188`)
+- `COMFY_HOST_BIND` — host address Compose binds the port to (default: `127.0.0.1`; use `0.0.0.0` for LAN access)
 - `COMFY_SHM_SIZE` — private `/dev/shm` size for the container (default: `16g`)
 - `DISABLE_ALL_CUSTOM_NODES` — disable all custom nodes by default (`true`/`false`)
 - `COMFY_ASSET_PROFILES` — comma-separated asset profiles to bootstrap inside the container; some profiles also expose the matching custom-node example workflows automatically
@@ -533,4 +547,4 @@ This repo only provides configuration and Docker wiring (and I do not really car
 
 ## Author
 
-dr-vij
+Vythios Intelligence — adapted from [dr-vij](https://github.com/dr-vij/DomfyUI-DGX-Spark-Docker-opinionated).
