@@ -91,8 +91,8 @@ COMFY_DATA_ROOT=/srv/vythios/shared/comfy
 Uncomment and set optional variables when you need them (for example `COMFY_ASSET_PROFILES`, `COMFY_NODE_BLACKLIST`, or `HF_TOKEN` for gated downloads).
 
 **Parameters:**
-- `UID` — user ID for the container process (shared service account `comfy` is `900`)
-- `GID` — group ID for the container process (shared group `vythios` is `1001`)
+- `UID` — user ID for the container process. Must be `900` to match the `comfy` passwd entry baked into the image (shared-host service account). Changing this without rebuilding the image for a different UID can break libraries that look up the process user (for example PyTorch via `getpwuid`).
+- `GID` — group ID for the container process (shared group `vythios` is `1001`). Does not need to match a group inside the image.
 - `UPDATE_DEPS` — update ComfyUI and custom nodes on each startup (`true`/`false`)
 - `COMFY_DATA_ROOT` — host directory for models, user, input, output, and download caches (default: `/srv/vythios/shared/comfy`)
 - `COMFY_PORT` — web interface port (default: `8188`)
@@ -122,7 +122,8 @@ mkdir -p venv
 For the shared `vythios` setup (multiple users, one ComfyUI service), bootstrap a dedicated service account and collaborative permissions once:
 
 ```bash
-# Service account used by UID/GID in .env (skip if comfy already exists)
+# Host service account used by UID/GID in .env (skip if comfy already exists).
+# The image also has a matching UID 900 passwd entry so name lookup works inside the container.
 sudo useradd \
   --system \
   --uid 900 \
@@ -175,7 +176,15 @@ docker compose build
 docker compose up
 ```
 
-After startup, ComfyUI will be available at: **http://localhost:8188**
+After startup, ComfyUI listens on **http://127.0.0.1:8188** on the Spark host (Compose default bind). From your laptop, forward the port over SSH, then open the UI locally:
+
+```bash
+ssh -L 8188:127.0.0.1:8188 <user>@<spark-host>
+```
+
+Then open **http://localhost:8188** in your browser. Keep that SSH session open while using the UI.
+
+First `docker compose up` can take a while (venv / torch / deps) before the UI responds.
 
 ### Stop
 
@@ -309,8 +318,8 @@ COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ALLOWLIST=ComfyUI-WanVideoWrapper,ComfyUI-KJ
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `UID` | User ID for running the container (`comfy` service account) | `900` |
-| `GID` | Group ID for running the container (`vythios`) | `1001` |
+| `UID` | User ID for running the container; must match the image `comfy` account (`900`) | `900` |
+| `GID` | Group ID for running the container (`vythios`); host GID, no image passwd requirement | `1001` |
 | `COMFY_DATA_ROOT` | Host root for models, user, input, output, and download caches | `/srv/vythios/shared/comfy` |
 | `UPDATE_DEPS` | Update ComfyUI and custom nodes | `false` |
 | `COMFY_PORT` | Web interface port | `8188` |
@@ -349,8 +358,9 @@ Recommended shared-host defaults:
 
 | Item | Value |
 |------|--------|
-| Service account | `comfy` (`UID=900`) |
-| Primary group | `vythios` (`GID=1001`) |
+| Service account | `comfy` (`UID=900`) on the host and in the image passwd database |
+| Primary group | `vythios` (`GID=1001`) on the host; compose runs as `900:1001` |
+| Image `HOME` | `/var/lib/comfy` (set in the Dockerfile for the `comfy` user) |
 | Data root mode | `3775` (`drwxrwsr-t`) owned `root:vythios` |
 | ACL | `g:vythios:rwx` and `d:g:vythios:rwx` on the data root |
 | Container umask | `002` (set in `entrypoint.sh`) |
