@@ -12,9 +12,10 @@ Uses ComfyUI-SAM3-DGX-Spark (SAM3Grounding + SaveYOLOLabels / CountSAM3Detection
 Staging only under:
   /srv/vythios/shared/comfy/output/synth_runs/<run_id>/
 
-Canonical workflows (git): tools/synth_dataset/workflows/
-Comfy UI path is a symlink (single copy):
-  ./tools/synth_dataset/sync_workflows.sh link|status
+Runtime workflows (always):
+  /srv/vythios/shared/comfy/user/default/workflows/
+Edit / load / test only from shared. Optional snapshot to git:
+  ./tools/synth_dataset/sync_workflows.sh pull
 
 Does NOT merge into the source train split.
 """
@@ -28,6 +29,7 @@ import shutil
 import sys
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -81,16 +83,38 @@ def _preprocess_for_count(src: Path, run_dir: Path, clahe: float, unsharp: float
 BASE = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 wf_smoke.BASE = BASE
 
-# Canonical workflows live in the repo; shared Comfy path should be symlinked.
-REPO_WORKFLOWS = HERE / "workflows"
+# Runtime workflows: always shared Comfy userdata (not git / working tree).
 COMFY_WORKFLOWS = Path("/srv/vythios/shared/comfy/user/default/workflows")
-DEFAULT_WORKFLOW = REPO_WORKFLOWS / "multiangle_qwen_edit_2511.json"
-DEFAULT_SAM3_WORKFLOW = REPO_WORKFLOWS / "sam3_label.json"
+DEFAULT_WORKFLOW = COMFY_WORKFLOWS / "multiangle_qwen_edit_2511.json"
+DEFAULT_SAM3_WORKFLOW = COMFY_WORKFLOWS / "sam3_label.json"
+DEFAULT_COUNT_TILED_WORKFLOW = COMFY_WORKFLOWS / "sam3_count_tiled.json"
 DEFAULT_COCO = HERE / "ontologies" / "construction_ppe.json"
 DEFAULT_OUT_ROOT = Path("/srv/vythios/shared/comfy/output/synth_runs")
 DEFAULT_INPUT_DIR = Path("/srv/vythios/shared/comfy/input")
 DEFAULT_ANGLES = "0,72,144,216,288"
 COUNT_PRESETS_PATH = HERE / "presets" / "count_presets.json"
+
+# Preset key → CLI flags that mean "user overrode this field".
+_PRESET_CLI_FLAGS: dict[str, tuple[str, ...]] = {
+    "prompt": ("--prompt",),
+    "label": ("--label",),
+    "confidence": ("--sam3-confidence",),
+    "max_aspect": ("--max-aspect",),
+    "min_extent": ("--min-extent",),
+    "clahe": ("--clahe",),
+    "unsharp": ("--unsharp",),
+    "max_side": ("--max-side",),
+    "nms_mode": ("--nms-mode",),
+    "auto_grid": ("--auto-grid", "--no-auto-grid"),
+    "shape_filter": ("--no-shape-filter",),
+    "tile_grid": ("--tile-grid",),
+    "tile_overlap": ("--tile-overlap",),
+    "centroid_dedup_px": ("--centroid-dedup",),
+}
+
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def load_count_presets() -> dict:
@@ -99,8 +123,19 @@ def load_count_presets() -> dict:
     return json.loads(COUNT_PRESETS_PATH.read_text(encoding="utf-8"))
 
 
-def apply_count_preset(args: argparse.Namespace) -> None:
-    """Overlay preset defaults onto args when --preset is set (CLI flags win if already atypical)."""
+def _cli_has(argv: Sequence[str], *options: str) -> bool:
+    """True if any of the option strings appear on the CLI (including --opt=value)."""
+    for tok in argv:
+        for opt in options:
+            if tok == opt or tok.startswith(opt + "="):
+                return True
+    return False
+
+
+def apply_count_preset(
+    args: argparse.Namespace, argv: Sequence[str] | None = None
+) -> None:
+    """Fill unset count fields from --preset. Explicit CLI flags always win."""
     name = getattr(args, "preset", None)
     if not name:
         return
@@ -110,28 +145,48 @@ def apply_count_preset(args: argparse.Namespace) -> None:
             f"unknown --preset {name!r}; choose from: {', '.join(sorted(presets))}"
         )
     p = presets[name]
-    # Always apply preset fields unless user passed explicit non-default via later logic;
-    # here we treat preset as the source of truth when selected.
-    args.prompt = p.get("prompt", args.prompt)
-    if getattr(args, "label", None) in (None, ""):
-        args.label = p.get("label", args.prompt)
-    args.sam3_confidence = float(p.get("confidence", args.sam3_confidence))
-    args.max_aspect = float(p.get("max_aspect", args.max_aspect))
-    args.min_extent = float(p.get("min_extent", args.min_extent))
-    args.clahe = float(p.get("clahe", args.clahe))
-    args.unsharp = float(p.get("unsharp", args.unsharp))
-    args.max_side = int(p.get("max_side", args.max_side))
-    args.nms_mode = str(p.get("nms_mode", args.nms_mode))
-    if p.get("auto_grid", True):
-        args.auto_grid = True
-    if not p.get("shape_filter", True):
-        args.no_shape_filter = True
-    log(f"preset={name}: prompt={args.prompt!r} thr={args.sam3_confidence} "
-        f"max_aspect={args.max_aspect} clahe={args.clahe} unsharp={args.unsharp}")
+    argv = list(sys.argv[1:] if argv is None else argv)
 
+    def _take(key: str) -> bool:
+        return not _cli_has(argv, *_PRESET_CLI_FLAGS[key])
 
-def log(msg: str) -> None:
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    if _take("prompt") and p.get("prompt"):
+        args.prompt = str(p["prompt"])
+    if _take("label"):
+        if getattr(args, "label", None) in (None, ""):
+            args.label = p.get("label", args.prompt)
+    if _take("confidence") and "confidence" in p:
+        args.sam3_confidence = float(p["confidence"])
+    if _take("max_aspect") and "max_aspect" in p:
+        args.max_aspect = float(p["max_aspect"])
+    if _take("min_extent") and "min_extent" in p:
+        args.min_extent = float(p["min_extent"])
+    if _take("clahe") and "clahe" in p:
+        args.clahe = float(p["clahe"])
+    if _take("unsharp") and "unsharp" in p:
+        args.unsharp = float(p["unsharp"])
+    if _take("max_side") and "max_side" in p:
+        args.max_side = int(p["max_side"])
+    if _take("nms_mode") and "nms_mode" in p:
+        args.nms_mode = str(p["nms_mode"])
+    if _take("auto_grid") and "auto_grid" in p:
+        args.auto_grid = bool(p["auto_grid"])
+    if _take("shape_filter") and "shape_filter" in p:
+        args.no_shape_filter = not bool(p["shape_filter"])
+    if _take("tile_grid") and "tile_grid" in p:
+        args.tile_grid = str(p["tile_grid"])
+    if _take("tile_overlap") and "tile_overlap" in p:
+        args.tile_overlap = float(p["tile_overlap"])
+    if _take("centroid_dedup_px") and "centroid_dedup_px" in p:
+        args.centroid_dedup = float(p["centroid_dedup_px"])
+
+    log(
+        f"preset={name}: prompt={args.prompt!r} thr={args.sam3_confidence} "
+        f"max_aspect={args.max_aspect} clahe={args.clahe} unsharp={args.unsharp} "
+        f"auto_grid={args.auto_grid} grid={args.tile_grid} "
+        f"overlap={args.tile_overlap} centroid_dedup={args.centroid_dedup} "
+        f"(CLI overrides preserved when flags were passed)"
+    )
 
 
 def require_sam3_nodes(*, need_yolo: bool = True, need_count: bool = False) -> dict:
@@ -570,9 +625,23 @@ def cmd_count(args: argparse.Namespace) -> int:
     require_sam3_nodes(need_yolo=False, need_count=not use_tiled)
     if use_tiled:
         info = wf_smoke.api("/object_info")
-        for req in ("LoadSAM3Model", "SAM3Grounding", "ImageScaleToMaxDimension", "MaskToImage"):
+        for req in (
+            "LoadSAM3Model",
+            "SAM3TiledCount",
+            "ImageScaleToMaxDimension",
+            "ImageCLAHE",
+            "ImageUnsharp",
+        ):
             if req not in info:
                 raise SystemExit(f"ComfyUI missing node {req!r}")
+        wf_count = Path(
+            getattr(args, "count_workflow", None) or DEFAULT_COUNT_TILED_WORKFLOW
+        )
+        if not wf_count.is_file():
+            raise SystemExit(
+                f"shared count workflow missing: {wf_count}\n"
+                "Create/edit it under /srv/vythios/shared/comfy/user/default/workflows/"
+            )
 
     nms_iou = None if float(args.nms_iou) < 0 else float(args.nms_iou)
 
@@ -582,12 +651,20 @@ def cmd_count(args: argparse.Namespace) -> int:
 
     label = (args.label or prompt).strip()
     results = []
+    object_info = wf_smoke.api("/object_info") if use_tiled else {}
     for src in images:
-        src_use = _preprocess_for_count(
-            src, run_dir, float(args.clahe), float(args.unsharp)
-        )
-        if src_use != src:
-            log(f"preprocess: clahe={args.clahe} unsharp={args.unsharp} → {src_use.name}")
+        # Tiled path: CLAHE/unsharp run inside the shared workflow nodes.
+        # 1x1 shortcut: optional host preprocess (no CLAHE nodes in that graph).
+        if use_tiled:
+            src_use = src
+        else:
+            src_use = _preprocess_for_count(
+                src, run_dir, float(args.clahe), float(args.unsharp)
+            )
+            if src_use != src:
+                log(
+                    f"preprocess: clahe={args.clahe} unsharp={args.unsharp} → {src_use.name}"
+                )
         ensure_input_image(src_use, Path(args.comfy_input))
         if len(images) == 1:
             out_path = run_dir / "count.png"
@@ -595,7 +672,7 @@ def cmd_count(args: argparse.Namespace) -> int:
             out_path = run_dir / f"count_{src.stem}.png"
         if use_tiled:
             log(
-                f"SAM3 count (tile+multi): {src_use.name} prompts={prompts} "
+                f"SAM3 count (shared sam3_count_tiled): {src_use.name} prompts={prompts} "
                 f"grid={args.tile_grid} auto_grid={auto_grid} thr={args.sam3_confidence}"
             )
             meta = run_count_tiled_multiprompt(
@@ -606,6 +683,8 @@ def cmd_count(args: argparse.Namespace) -> int:
                 comfy_input=Path(args.comfy_input),
                 comfy_output=Path(args.comfy_output),
                 run_prompt=run_prompt,
+                ui_to_api=wf_smoke.ui_to_api,
+                object_info=object_info,
                 label=label,
                 min_score=args.min_score,
                 max_side=args.max_side,
@@ -620,6 +699,12 @@ def cmd_count(args: argparse.Namespace) -> int:
                 min_area=args.min_area,
                 max_area=args.max_area,
                 auto_grid=auto_grid,
+                centroid_dedup_px=float(getattr(args, "centroid_dedup", 0.0)),
+                clahe=float(args.clahe),
+                unsharp=float(args.unsharp),
+                workflow=Path(
+                    getattr(args, "count_workflow", None) or DEFAULT_COUNT_TILED_WORKFLOW
+                ),
             )
         else:
             log(
@@ -799,6 +884,15 @@ def main() -> int:
         help="One or more images",
     )
     p_count.add_argument(
+        "--count-workflow",
+        type=Path,
+        default=DEFAULT_COUNT_TILED_WORKFLOW,
+        help=(
+            "Shared Comfy UI workflow for tiled count "
+            f"(default {DEFAULT_COUNT_TILED_WORKFLOW})"
+        ),
+    )
+    p_count.add_argument(
         "--preset",
         default=None,
         help="Named preset from presets/count_presets.json (e.g. rebar_ends, brick_faces)",
@@ -910,6 +1004,15 @@ def main() -> int:
         type=int,
         default=0,
         help="Reject masks larger than this many pixels (0 = off)",
+    )
+    p_count.add_argument(
+        "--centroid-dedup",
+        type=float,
+        default=0.0,
+        help=(
+            "After NMS, drop lower-score dets whose centroids are within this "
+            "distance in px (0 = off; helps fine grids not double-count seams)"
+        ),
     )
     _add_common_sam3_args(p_count)
     p_count.set_defaults(func=cmd_count)

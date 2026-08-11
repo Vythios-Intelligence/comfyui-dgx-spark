@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Single-copy synth workflows:
-#   Canonical (git): tools/synth_dataset/workflows/
-#   Comfy UI path:   /srv/vythios/shared/comfy/user/default/workflows/
+# Workflows runtime source of truth:
+#   /srv/vythios/shared/comfy/user/default/workflows/
 #
-# Prefer: link (shared → repo symlinks). pull/push remain escape hatches if the
-# Comfy UI replaces a symlink with a real file on save.
+# Edit / load / test ONLY from shared. The repo copy under
+# tools/synth_dataset/workflows/ is an optional snapshot (git), not runtime.
+#
+#   pull   shared → repo snapshot (optional, before a commit)
+#   push   repo snapshot → shared (seed / recover shared from git)
+#   status compare
+#   link   symlinks (NOT listed by ComfyUI — avoid)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,17 +24,14 @@ FILES=(
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") <link|status|pull|push>
+Usage: $(basename "$0") <pull|push|status|link>
 
-  link   Make Comfy paths symlinks → repo (single copy; preferred)
-  status Show comfy vs repo (file/symlink/mtime)
-  pull   Comfy → repo   (escape if UI broke a symlink)
-  push   repo → Comfy   (copies real files; undoes link mode)
+  pull   shared → repo snapshot (optional; for git if you want a backup)
+  push   repo snapshot → shared (seed/recover; runtime remains shared afterward)
+  status Show shared vs repo
+  link   Symlinks shared → repo (avoid: ComfyUI does not list symlinks)
 
-Only these files are synced:
-  ${FILES[*]}
-
-Override Comfy dir with COMFY_WORKFLOWS_DIR if needed.
+Runtime always reads: $COMFY_WF
 EOF
 }
 
@@ -60,7 +61,6 @@ _copy_one() {
     echo "  SKIP (missing source): $src"
     return 0
   fi
-  # Resolve symlink source to real file for copy
   local real
   real="$(readlink -f "$src")"
   install -m 664 "$real" "$dest"
@@ -69,69 +69,47 @@ _copy_one() {
 
 cmd_link() {
   _validate_dirs
-  echo "link: $COMFY_WF → $REPO_WF (symlinks)"
+  echo "WARN: ComfyUI does not list symlinks in the workflows panel." >&2
+  echo "link: $COMFY_WF → $REPO_WF"
   for f in "${FILES[@]}"; do
     local src="$REPO_WF/$f"
     local dest="$COMFY_WF/$f"
-    if [[ ! -f "$src" ]]; then
-      echo "  SKIP (missing repo file): $src"
-      continue
-    fi
-    if [[ -L "$dest" ]]; then
-      local cur
-      cur="$(readlink -f "$dest")"
-      local want
-      want="$(readlink -f "$src")"
-      if [[ "$cur" == "$want" ]]; then
-        echo "  OK  $f (already linked)"
-        continue
-      fi
-    fi
-    if [[ -e "$dest" || -L "$dest" ]]; then
-      # Keep a one-shot backup only if dest is a regular file (not our symlink)
-      if [[ -f "$dest" && ! -L "$dest" ]]; then
-        local bak="${dest}.bak_before_link"
-        if [[ ! -e "$bak" ]]; then
-          cp -a "$dest" "$bak"
-          echo "  BAK $f → $(basename "$bak")"
-        fi
-      fi
-      rm -f "$dest"
-    fi
+    [[ -f "$src" ]] || { echo "  SKIP missing $src"; continue; }
+    rm -f "$dest"
     ln -s "$src" "$dest"
     echo "  LNK $f → $src"
   done
-  echo "Comfy UI loads the repo JSON via symlink (single copy)."
 }
 
 cmd_pull() {
   _validate_dirs
-  echo "pull: $COMFY_WF → $REPO_WF"
+  echo "pull (snapshot): $COMFY_WF → $REPO_WF"
   for f in "${FILES[@]}"; do
     local src="$COMFY_WF/$f"
-    local dest="$REPO_WF/$f"
     if [[ -L "$src" ]]; then
-      echo "  SKIP $f (symlink; already single-copy — edit repo or use status)"
+      echo "  SKIP $f (symlink — convert to real file in shared first)"
       continue
     fi
-    _copy_one "$src" "$dest"
+    _copy_one "$src" "$REPO_WF/$f"
   done
 }
 
 cmd_push() {
   _validate_dirs
-  echo "push: $REPO_WF → $COMFY_WF (real files; prefer 'link')"
+  echo "push (seed shared from repo snapshot): $REPO_WF → $COMFY_WF"
   for f in "${FILES[@]}"; do
     local dest="$COMFY_WF/$f"
     [[ -e "$dest" || -L "$dest" ]] && rm -f "$dest"
     _copy_one "$REPO_WF/$f" "$dest"
   done
+  rm -f "$COMFY_WF"/*.bak_before_link
+  echo "Runtime source of truth remains: $COMFY_WF"
   echo "Refresh the ComfyUI workflows panel if it was open."
 }
 
 cmd_status() {
   _validate_dirs
-  printf '%-32s %-10s %-22s %-22s\n' "file" "comfy_type" "comfy_target/mtime" "repo_mtime"
+  printf '%-32s %-10s %-22s %-22s\n' "file" "shared_type" "shared_mtime" "repo_mtime"
   for f in "${FILES[@]}"; do
     local c="$COMFY_WF/$f" r="$REPO_WF/$f"
     local ctype="-" cinfo="-" rm="-"

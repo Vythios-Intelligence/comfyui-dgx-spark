@@ -120,6 +120,9 @@ def choose_grid(median_end_px: float, n_dets: int = 0) -> tuple[int, int, str]:
     m = float(median_end_px)
     if m <= 0 and n_dets == 0:
         return 3, 3, "probe_empty_try_3x3"
+    # Detections present but no usable short-side (degenerate boxes) — avoid 5x5 blow-up.
+    if m <= 0 and n_dets > 0:
+        return 2, 2, f"median_end_px={m:.1f} with n_dets={n_dets} → 2x2 (degenerate)"
     if m >= 40:
         return 1, 1, f"median_end_px={m:.1f}>=40 → 1x1"
     if m >= 20:

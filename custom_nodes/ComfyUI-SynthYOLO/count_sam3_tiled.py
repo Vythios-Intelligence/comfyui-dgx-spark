@@ -237,7 +237,7 @@ class SAM3TiledCount:
         nms_iou: float = 0.0,
         nms_mode: str = "hybrid",
         shape_filter: bool = True,
-        max_aspect: float = 3.0,
+        max_aspect: float = 5.0,
         min_extent: float = 0.25,
         min_area: int = 0,
         max_area: int = 0,
@@ -264,24 +264,53 @@ class SAM3TiledCount:
         probe_pack = None
 
         if auto_grid:
+            def _filter_probe_boxes(boxes, scores):
+                out: list[list[float]] = []
+                for i, box in enumerate(boxes):
+                    if not isinstance(box, (list, tuple)) or len(box) < 4:
+                        continue
+                    sc = float(scores[i]) if i < len(scores) else 1.0
+                    if sc < float(min_score):
+                        continue
+                    out.append([float(v) for v in box[:4]])
+                return out
+
+            thr_probe = float(confidence_threshold)
             probe_masks, probe_boxes, probe_scores = _run_grounding(
                 sam3_cls,
                 sam3_model_config,
                 _pil_to_image_tensor(pil),
-                confidence_threshold,
+                thr_probe,
                 prompts[0],
                 max_detections,
             )
-            filt_boxes: list[list[float]] = []
-            for i, box in enumerate(probe_boxes):
-                if not isinstance(box, (list, tuple)) or len(box) < 4:
-                    continue
-                sc = float(probe_scores[i]) if i < len(probe_scores) else 1.0
-                if sc < float(min_score):
-                    continue
-                filt_boxes.append([float(v) for v in box[:4]])
+            filt_boxes = _filter_probe_boxes(probe_boxes, probe_scores)
             median_px = median_short_side_px(filt_boxes)
-            gx, gy, tiles, grid_reason = choose_roi_tiling(
+            # Harden probe: empty / degenerate → retry at lower confidence once.
+            if (not filt_boxes or median_px <= 0) and thr_probe > 0.08:
+                retry_thr = max(0.08, thr_probe * 0.5)
+                log.info(
+                    "SAM3TiledCount probe weak (n=%d median=%.1f) → retry thr=%.3f",
+                    len(filt_boxes),
+                    median_px,
+                    retry_thr,
+                )
+                del probe_masks
+                probe_masks, probe_boxes, probe_scores = _run_grounding(
+                    sam3_cls,
+                    sam3_model_config,
+                    _pil_to_image_tensor(pil),
+                    retry_thr,
+                    prompts[0],
+                    max_detections,
+                )
+                filt_boxes = _filter_probe_boxes(probe_boxes, probe_scores)
+                median_px = median_short_side_px(filt_boxes)
+                grid_reason = f"probe_retry_thr={retry_thr}"
+            else:
+                grid_reason = "probe_ok"
+
+            gx, gy, tiles, roi_reason = choose_roi_tiling(
                 median_px,
                 len(filt_boxes),
                 filt_boxes,
@@ -289,6 +318,7 @@ class SAM3TiledCount:
                 ch,
                 overlap=float(tile_overlap),
             )
+            grid_reason = f"{grid_reason}; {roi_reason}"
             if gx <= 1 and gy <= 1 and len(prompts) == 1:
                 reuse_probe = True
                 probe_pack = (probe_masks, probe_boxes, probe_scores)

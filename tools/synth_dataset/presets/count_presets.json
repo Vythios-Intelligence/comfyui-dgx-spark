@@ -20,14 +20,14 @@
     "confidence": 0.15,
     "max_aspect": 3.0,
     "min_extent": 0.25,
-    "clahe": 0.0,
+    "clahe": 2.0,
     "unsharp": 0.0,
     "auto_grid": true,
     "max_side": 1280,
     "shape_filter": true,
     "nms_mode": "hybrid",
     "centroid_dedup_px": 0.0,
-    "notes": "Sun-blown faces: try clahe=2.0. Avoid long prompts like 'concrete paving brick'."
+    "notes": "CLAHE 2.0 by default for sun-blown faces; override with --clahe 0 to disable. Avoid long prompts like 'concrete paving brick'."
   },
   "rebar_ends_soft": {
     "prompt": "circular metal end",
@@ -43,5 +43,22 @@
     "nms_mode": "hybrid",
     "centroid_dedup_px": 0.0,
     "notes": "Same as rebar_ends with mild unsharp for soft DoF."
+  },
+  "rebar_pile": {
+    "prompt": "circular metal end",
+    "label": "circular metal end",
+    "confidence": 0.15,
+    "max_aspect": 5.0,
+    "min_extent": 0.25,
+    "clahe": 0.0,
+    "unsharp": 0.0,
+    "auto_grid": false,
+    "tile_grid": "4x4",
+    "tile_overlap": 0.3,
+    "max_side": 2048,
+    "shape_filter": true,
+    "nms_mode": "hybrid",
+    "centroid_dedup_px": 8.0,
+    "notes": "Dense rebar piles. Winner of eval/tune_rebar.py: max_side 2048 + forced 4x4 (overlap 0.3) + centroid_dedup 8. On rebar_pile_new: auto=225 -> 4x4=456; 5x5=490 but scattered and slower (208s) and worse on simpler stacks (4x4=85 vs 5x5=58). KEEP prompt 'circular metal end' -- 'rebar end' returns 0 detections. Probe auto-grid collapses (median_px=0) here, so grid is forced. Recall ceiling: defocused/oblique SIDE bundles stay uncounted (needs 2-stage crop or a dedicated detector)."
   }
 }

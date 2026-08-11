@@ -186,7 +186,7 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "CANONICO conteo. Repo single-copy: tools/synth_dataset/workflows/ (shared is symlink).\n\nPRESETS (tools/synth_dataset/presets/count_presets.json):\n• rebar_ends: circular metal end | thr 0.15 | max_aspect 5 | preprocess OFF\n• brick_faces: brick | thr 0.15 | max_aspect 3 | CLAHE 2.0 if sun-blown\n• Prompt CORTO. Depth: NO en ruta principal.\n\nTiling: auto_grid ROI/density (idea SAM3Count). Preprocess bypass por defecto (0).\nSalida: overlay PNG + count.json under output/synth_runs/sam3_count_tiled/"
+        "CANONICO conteo. Git: tools/synth_dataset/workflows/ — sync a Comfy con ./sync_workflows.sh push (archivos reales).\n\nPRESETS (tools/synth_dataset/presets/count_presets.json):\n• rebar_ends: circular metal end | thr 0.15 | max_aspect 5 | preprocess OFF\n• brick_faces: brick | thr 0.15 | max_aspect 3 | CLAHE 2.0 if sun-blown\n• Prompt CORTO. Depth: NO en ruta principal.\n\nTiling: auto_grid ROI/density (idea SAM3Count). Preprocess bypass por defecto (0).\nSalida: overlay PNG + count.json under output/synth_runs/sam3_count_tiled/"
       ]
     }
   ],

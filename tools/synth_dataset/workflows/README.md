@@ -1,41 +1,32 @@
-# Synth dataset workflows
+# Workflow snapshots (optional git)
 
-**Canonical (git):** this directory.
-
-**Comfy UI path (symlink → repo):**
+**Runtime source of truth (always use this):**
 
 ```text
 /srv/vythios/shared/comfy/user/default/workflows/
 ```
 
-## Sync / single copy
+Edit, load, and test workflows **only from shared**. CLI count/label modes also read from shared.
+
+This directory is an optional **git snapshot**, not what ComfyUI or the CLI use at runtime.
 
 ```bash
-cd /srv/vythios/shared/projects/gomez/comfyui-dgx-spark
+# After editing in Comfy UI / shared — optional backup into git:
+./tools/synth_dataset/sync_workflows.sh pull
 
-./tools/synth_dataset/sync_workflows.sh link    # preferred: shared → repo symlinks
+# Seed/recover shared from a git snapshot:
+./tools/synth_dataset/sync_workflows.sh push
+
 ./tools/synth_dataset/sync_workflows.sh status
-# Escape hatches if the UI replaces a symlink with a real file:
-./tools/synth_dataset/sync_workflows.sh pull   # Comfy file → repo
-./tools/synth_dataset/sync_workflows.sh push   # repo → Comfy file (undoes link)
 ```
 
-Whitelisted for link/status:
+Whitelisted names:
 
 | File | Role |
 |------|------|
-| `sam3_count_tiled.json` | **Canonical count:** preprocess OFF → upscale → ROI `SAM3TiledCount` → PNG+JSON |
-| `sam3_count.json` | Shortcut 1×1 (aligned with `rebar_ends`) |
-| `sam3_label.json` | SAM3 → YOLO labels |
-| `multiangle_qwen_edit_2511.json` | Qwen Edit 2511 + Multiangle |
+| `sam3_count_tiled.json` | Canonical inventory count (ROI `SAM3TiledCount`) |
+| `sam3_count.json` | 1×1 shortcut |
+| `sam3_label.json` | SAM3 → YOLO |
+| `multiangle_qwen_edit_2511.json` | Multiangle synth |
 
-Also in this folder (repo only, not auto-linked):
-
-| File | Role |
-|------|------|
-| `sam3_count_native_experimental.json` | A/B native SAM3.1 — **not** production |
-| `archive/` | Snapshots before accuracy changes |
-
-### Count presets
-
-See `../presets/count_presets.json` and `../AUDIT_SAM3_COUNT.md`.
+Also here (optional): `sam3_count_native_experimental.json`, `archive/`.

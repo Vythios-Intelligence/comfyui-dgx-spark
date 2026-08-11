@@ -8,17 +8,18 @@ Internal smoke tooling for DGX Spark. **Staging only — never merges into train
 tools/synth_dataset/
   run_multiangle_coco.py      # CLI: coco | label | masks | count | record(stub)
   sam3_annotate_comfy.py      # ComfyUI-SAM3-DGX-Spark → YOLO / masks / count
-  sync_workflows.sh           # link|status (single-copy symlinks) + pull/push escapes
+  sync_workflows.sh           # pull (optional git snapshot) | push (seed shared) | status
   presets/count_presets.json  # rebar_ends / brick_faces / …
   eval/                       # inventory QA (bench stability/overlays; no hand-count GT)
   AUDIT_SAM3_COUNT.md         # technical audit + change log
   ontologies/construction_ppe.json
   lib/
-  workflows/                  # canonical git workflows (Comfy path is symlink)
+  workflows/                  # optional git snapshot only — not runtime
 ```
 
-**Canonical workflows (git):** `tools/synth_dataset/workflows/`  
-Comfy UI loads them via symlink: `./tools/synth_dataset/sync_workflows.sh link`
+**Runtime workflows (always):** `/srv/vythios/shared/comfy/user/default/workflows/`  
+Edit / load / test only from shared. CLI count/label/coco also read from shared.  
+Optional git snapshot: `./tools/synth_dataset/sync_workflows.sh pull`
 
 ## Prerequisites
 
@@ -63,20 +64,48 @@ Per-instance mask PNGs are temporary and deleted after the overlay is built.
 
 ## Open-vocab count (UI or CLI)
 
-**Canonical UI workflow:** `sam3_count_tiled`  
+**Canonical UI workflow (shared):** `sam3_count_tiled.json`  
 (preprocess **OFF** by default → upscale 1280 → ROI `SAM3TiledCount` → PNG + `count.json`).
+
+CLI `count` con tiling ejecuta ese mismo workflow shared (no reimplementa tiles en el host).
 
 `sam3_count` queda como **atajo 1×1** (sin tiling) para escenas simples.
 
 ### Presets (`presets/count_presets.json`)
 
-| Escena | prompt | thr | max_aspect | preprocess default |
-|---|---|---|---|---|
-| **rebar_ends** | `circular metal end` | 0.15 | **5.0** | off |
-| **rebar_ends_soft** | same | 0.15 | 5.0 | unsharp 0.35 |
-| **brick_faces** | `brick` | 0.15 | 3.0 | off (CLAHE 2.0 if sun-blown) |
+| Escena | prompt | thr | max_aspect | grid / max_side | preprocess default |
+|---|---|---|---|---|---|
+| **rebar_ends** | `circular metal end` | 0.15 | **5.0** | auto / 1280 | off |
+| **rebar_ends_soft** | same | 0.15 | 5.0 | auto / 1280 | unsharp 0.35 |
+| **rebar_pile** | `circular metal end` | 0.15 | 5.0 | **4x4 / 2048** + centroid_dedup 8 | off |
+| **brick_faces** | `brick` | 0.15 | 3.0 | auto / 1280 | CLAHE 2.0 (override `--clahe 0`) |
 
 Evitar prompts largos tipo `concrete paving brick` (fragmentan textura → sobrecuento).
+
+**Prompt para varilla: usar siempre `circular metal end`.** Empíricamente `rebar end` devuelve **0 detecciones** en SAM3 (ver `eval/tune_rebar.py`).
+
+### Pilas densas de varilla (`rebar_pile`)
+
+En pilas densas/desenfocadas el `auto_grid` colapsa (probe `median_px=0`) y subcuenta. Forzar resolución + grid fino sube mucho el recall de la pila nítida:
+
+```bash
+./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py count \
+  --image /srv/vythios/shared/comfy/input/rebar_pile_new.png \
+  --preset rebar_pile \
+  --run-id rebar_pile_demo
+```
+
+Barrido A/B (max_side × grid × prompt × preprocess) sobre el workflow shared:
+
+```bash
+./venv/bin/python -u tools/synth_dataset/eval/tune_rebar.py \
+  --images rebar_pile_new.png rebar_stack_clean.png \
+  --max-sides 2048 --grids auto 4x4 5x5
+```
+
+Resultados (`rebar_pile_new`): auto=225 → **4x4=456** → 5x5=490 (disperso, +208s y peor en escenas simples: stack 4x4=85 vs 5x5=58). Ganador **4x4 @ 2048**.
+
+**Techo de recall:** aun con 4x4, los haces laterales muy desenfocados / en ángulo siguen sin contarse. Superarlo requiere 2-etapas (recorte a ROI del haz) o un detector dedicado entrenado con sintéticos — fuera de esta iteración.
 
 ### CLI
 

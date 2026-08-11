@@ -15,8 +15,9 @@ LoadImage
   → SaveImage (overlay) + SaveCountJSON
 ```
 
-Canonical JSON: `tools/synth_dataset/workflows/sam3_count_tiled.json`  
-Comfy UI: symlink desde `/srv/vythios/shared/comfy/user/default/workflows/` (`./sync_workflows.sh link`).
+**Runtime source of truth:** `/srv/vythios/shared/comfy/user/default/workflows/sam3_count_tiled.json`  
+(Editar / probar solo ahí. CLI `count` tiled también lo lee desde shared.)  
+Repo `tools/synth_dataset/workflows/` = snapshot opcional (`sync_workflows.sh pull`). ComfyUI no lista symlinks.
 
 ## Diagrama lógico
 
@@ -87,12 +88,34 @@ No entra en SAM3 en el grafo de conteo. Se mantiene **diferido**. No aporta cond
 ## Cambios realizados (esta rama)
 
 1. Commit baseline local en `gomez` (sin push).
-2. Single-copy workflows vía symlinks + `sync_workflows.sh link`.
-3. ROI/density tiling (idea SAM3Count) en `mask_filters.choose_roi_tiling` + nodo/CLI.
-4. Presets `presets/count_presets.json`; CLI `--preset`; preprocess OFF por defecto en UI.
-5. `SaveCountJSON` + `count.json` desde CLI.
-6. Archive de workflows previos; bench harness; workflow experimental nativo.
-7. Docs alineadas.
+2. Workflows runtime = shared (archivos reales). Git snapshot opcional via `pull`. ComfyUI no lista symlinks.
+3. ROI/density tiling (idea SAM3Count) en `mask_filters.choose_roi_tiling` + nodo `SAM3TiledCount`.
+4. CLI tiled unificado: carga shared `sam3_count_tiled.json` (mismo grafo que la UI).
+5. Presets `presets/count_presets.json`; CLI `--preset`; preprocess OFF por defecto en UI.
+6. Probe endurecido (retry thr bajo + grid 2×2 si median=0 con dets).
+7. `SaveCountJSON` (requiere reload de SynthYOLO) + archive / bench / experimental nativo.
+8. Docs: shared = SoT; no es necesario commitear JSONs de workflows.
+9. `centroid_dedup_px` cableado end-to-end (preset → CLI `--centroid-dedup` → nodo).
+10. Preset `rebar_pile` + harness `eval/tune_rebar.py` (barrido max_side × grid × prompt × preprocess sobre workflow shared).
+
+## Conteo de varilla — tuning A/B (2026-08-11)
+
+`eval/tune_rebar.py` sobre workflow shared, `--centroid-dedup 8`, thr 0.15:
+
+| escena | auto | 4x4@2048 | 5x5@2048 |
+|---|---|---|---|
+| `rebar_pile_new` | 225 | **456** | 490 (disperso, 208s) |
+| `rebar_stack_clean` | 28 | **85** | 58 |
+
+Conclusiones:
+- **Resolución + grid fino** es la mayor palanca de recall en pilas densas: `auto` colapsa a probe débil (`median_px=0`), 4x4@2048 casi duplica cobertura.
+- **4x4 gana** a 5x5: 5x5 sube el número en la pila grande pero disperso y ~+35s, y **empeora** escenas simples (fragmenta). Fijado en preset `rebar_pile`.
+- **Prompt**: `circular metal end` es el único que responde; `rebar end` → **0 detecciones** (dato empírico, no usar).
+- **Techo de recall**: los haces laterales muy desenfocados / en ángulo siguen sin contarse aun con 4x4. Preprocesado (CLAHE/unsharp) no lo resuelve (no recupera DoF).
+
+### Siguientes pasos (fuera de esta iteración, por ROI)
+- **B — 2-etapas crop-a-ROI**: máscara gruesa del haz (SAM3 "rebar bundle" o RMBG/BiRefNet, ya disponibles) → recorte + upscale → conteo tiled solo en el ROI. Concentra resolución donde están los extremos.
+- **C — detector dedicado**: generar sintéticos con GT exacto (Blender procedural de cilindros → máscaras/conteo gratis) + labels que SAM3 arranca, y entrenar YOLO/RT-DETR de "extremo de varilla". **No** finetunear SAM3 (pack solo inferencia). Reusa la fábrica de datos YOLO existente.
 
 ## Cambios que NO se hicieron
 
@@ -124,3 +147,4 @@ El sistema debe **sustituir el conteo manual**, no pedirlo. Validación = overla
 2. Ajustar thr / max_aspect / ROI solo si el overlay falla de forma sistemática.
 3. A/B nativo `sam3_count_native_experimental` si aporta overlays más limpios.
 4. Reabrir depth **solo** si el rebar lejano sigue fallando tras ROI.
+5. Implementar B (2-etapas crop-a-ROI) o C (detector dedicado) para romper el techo de recall en haces laterales.

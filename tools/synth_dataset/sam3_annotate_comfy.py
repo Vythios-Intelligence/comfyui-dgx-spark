@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -22,19 +22,12 @@ if _SYNTH_NODE.is_dir() and str(_SYNTH_NODE) not in sys.path:
 
 from lib.complete_labels import complete_absence_labels  # noqa: E402
 from lib.synonyms import ROOT_IGNORE, sam3_classes_for  # noqa: E402
-from mask_filters import (  # noqa: E402
-    choose_roi_tiling,
-    clamp_grid,
-    default_nms_iou,
-    make_tiles as _make_tiles,
-    median_short_side_px,
-    nms_keep as _nms_keep_shared,
-    shape_ok as _shape_ok,
-)
 
-DEFAULT_SAM3_WORKFLOW = Path(
-    "/srv/vythios/shared/comfy/user/default/workflows/sam3_label.json"
-)
+# Runtime source of truth: Comfy shared userdata (not the git working tree).
+COMFY_WORKFLOWS = Path("/srv/vythios/shared/comfy/user/default/workflows")
+DEFAULT_SAM3_WORKFLOW = COMFY_WORKFLOWS / "sam3_label.json"
+DEFAULT_COUNT_TILED_WORKFLOW = COMFY_WORKFLOWS / "sam3_count_tiled.json"
+DEFAULT_COUNT_WORKFLOW = COMFY_WORKFLOWS / "sam3_count.json"
 
 _OVERLAY_COLORS = [
     (255, 0, 0),
@@ -346,7 +339,7 @@ def run_count_via_comfy(
     checkpoint: str = "sam3.safetensors",
     timeout: int = 240,
     shape_filter: bool = True,
-    max_aspect: float = 3.0,
+    max_aspect: float = 5.0,
     min_extent: float = 0.25,
     min_area: int = 0,
     max_area: int = 0,
@@ -478,133 +471,28 @@ def run_count_via_comfy(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _scale_to_max_side(im: Image.Image, max_side: int) -> Image.Image:
-    w, h = im.size
-    m = max(w, h)
-    if m <= 0 or m == max_side:
-        return im.convert("RGB")
-    s = max_side / m
-    return im.convert("RGB").resize((max(1, int(w * s)), max(1, int(h * s))), Image.LANCZOS)
+def _strip_ui_nodes(wf: dict, drop_types: set[str]) -> dict:
+    """Remove UI-only / unavailable nodes and their links (deep copy)."""
+    wf = json.loads(json.dumps(wf))
+    drop_ids = {n["id"] for n in wf.get("nodes", []) if n.get("type") in drop_types}
+    if not drop_ids:
+        return wf
+    wf["nodes"] = [n for n in wf.get("nodes", []) if n["id"] not in drop_ids]
+    kept_links = []
+    for link in wf.get("links") or []:
+        # UI link: [id, src, sslot, dst, dslot, type]
+        if len(link) >= 5 and (link[1] in drop_ids or link[3] in drop_ids):
+            continue
+        kept_links.append(link)
+    wf["links"] = kept_links
+    return wf
 
 
-def _draw_count_label(pil: Image.Image, text: str) -> Image.Image:
-    draw = ImageDraw.Draw(pil)
-    try:
-        font = ImageFont.truetype("DejaVuSans-Bold.ttf", max(18, pil.height // 18))
-    except Exception:  # noqa: BLE001
-        font = ImageFont.load_default()
-    try:
-        bbox = draw.textbbox((0, 0), text, font=font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    except Exception:  # noqa: BLE001
-        tw, th = len(text) * 10, 24
-    pad = max(6, th // 3)
-    draw.rectangle([0, 0, tw + 2 * pad, th + 2 * pad], fill=(0, 0, 0))
-    draw.text((pad, pad), text, fill=(0, 255, 0), font=font)
-    return pil
-
-
-def _sam3_detect_raw(
-    image_name: str,
-    *,
-    text_prompt: str,
-    confidence: float,
-    comfy_output: Path,
-    run_prompt,
-    checkpoint: str,
-    max_side: int,
-    timeout: int,
-) -> tuple[list[list[float]], list[float], list[Path], float, Path]:
-    """SAM3 on a Comfy input image; return boxes, scores, mask paths, seconds, tmp_dir."""
-    tmp_rel = f"synth_runs/_tile_tmp_{uuid.uuid4().hex[:8]}"
-    tmp_dir = Path(comfy_output) / tmp_rel
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    prompt = {
-        "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
-        "7": {
-            "class_type": "ImageScaleToMaxDimension",
-            "inputs": {
-                "image": ["1", 0],
-                "upscale_method": "lanczos",
-                "largest_size": int(max_side),
-            },
-        },
-        "2": {
-            "class_type": "LoadSAM3Model",
-            "inputs": {
-                "checkpoint": checkpoint,
-                "precision": "auto",
-                "compile": False,
-            },
-        },
-        "3": {
-            "class_type": "SAM3Grounding",
-            "inputs": {
-                "sam3_model_config": ["2", 0],
-                "image": ["7", 0],
-                "confidence_threshold": float(confidence),
-                "text_prompt": text_prompt,
-                "max_detections": -1,
-            },
-        },
-        "4": {"class_type": "MaskToImage", "inputs": {"mask": ["3", 0]}},
-        "5": {
-            "class_type": "SaveImage",
-            "inputs": {
-                "images": ["4", 0],
-                "filename_prefix": f"{tmp_rel}/masks",
-            },
-        },
-    }
-    try:
-        res = run_prompt(prompt, timeout=timeout)
-        outs = (res.get("history") or {}).get("outputs") or {}
-        node3 = outs.get("3") or {}
-        boxes_raw = node3.get("boxes") or ["[]"]
-        scores_raw = node3.get("scores") or ["[]"]
-        boxes = json.loads(boxes_raw[0] if isinstance(boxes_raw, list) else boxes_raw)
-        scores = json.loads(scores_raw[0] if isinstance(scores_raw, list) else scores_raw)
-        masks = sorted(tmp_dir.glob("masks_*.png"))
-        if not masks:
-            for node_out in outs.values():
-                for img in node_out.get("images") or []:
-                    sub = img.get("subfolder") or ""
-                    p = (
-                        Path(comfy_output) / sub / img["filename"]
-                        if sub
-                        else Path(comfy_output) / img["filename"]
-                    )
-                    if p.is_file() and "mask" in p.name.lower():
-                        masks.append(p)
-            masks = sorted(masks)
-        boxes = [list(map(float, b[:4])) for b in boxes if isinstance(b, (list, tuple)) and len(b) >= 4]
-        scores = [float(s) for s in scores]
-        # align lengths
-        n = min(len(boxes), len(masks)) if boxes and masks else max(len(boxes), len(masks))
-        if masks and not boxes:
-            # derive boxes from masks
-            derived = []
-            for mp in masks:
-                m = np.asarray(Image.open(mp).convert("L"))
-                ys, xs = np.where(m > 127)
-                if len(xs) == 0:
-                    derived.append([0.0, 0.0, 0.0, 0.0])
-                else:
-                    derived.append(
-                        [float(xs.min()), float(ys.min()), float(xs.max()) + 1, float(ys.max()) + 1]
-                    )
-            boxes = derived
-            scores = scores[: len(boxes)] + [1.0] * max(0, len(boxes) - len(scores))
-        elif boxes and not masks:
-            masks = []
-        else:
-            boxes, scores, masks = boxes[:n], scores[:n], masks[:n]
-            if len(scores) < len(boxes):
-                scores = scores + [1.0] * (len(boxes) - len(scores))
-        return boxes, scores, masks, float(res.get("total_s") or 0.0), tmp_dir
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+def _find_first(prompt: dict, class_type: str) -> str | None:
+    for nid, node in prompt.items():
+        if node.get("class_type") == class_type:
+            return nid
+    return None
 
 
 def run_count_tiled_multiprompt(
@@ -616,6 +504,8 @@ def run_count_tiled_multiprompt(
     comfy_input: Path,
     comfy_output: Path,
     run_prompt,
+    ui_to_api,
+    object_info: dict,
     label: str | None = None,
     min_score: float = 0.0,
     max_side: int = 1280,
@@ -624,17 +514,22 @@ def run_count_tiled_multiprompt(
     tile_overlap: float = 0.25,
     nms_iou: float | None = None,
     nms_mode: str = "hybrid",
-    timeout: int = 240,
+    timeout: int = 600,
     shape_filter: bool = True,
-    max_aspect: float = 3.0,
+    max_aspect: float = 5.0,
     min_extent: float = 0.25,
     min_area: int = 0,
     max_area: int = 0,
-    auto_grid: bool = False,
+    auto_grid: bool = True,
+    centroid_dedup_px: float = 0.0,
+    clahe: float = 0.0,
+    unsharp: float = 0.0,
+    workflow: Path | None = None,
 ) -> dict:
-    """Tiling + multi-prompt SAM3 count → one masks+number PNG.
+    """Count via shared Comfy workflow ``sam3_count_tiled`` (SAM3TiledCount node).
 
-    Generic: any prompts. Tiles are merged with NMS in full-image coordinates.
+    Runtime source of truth is ``/srv/vythios/shared/comfy/user/default/workflows/``.
+    Preprocess (CLAHE/unsharp) is applied inside the workflow nodes — not on the host.
     """
     image_path = Path(image_path)
     if not image_path.is_file():
@@ -643,219 +538,231 @@ def run_count_tiled_multiprompt(
     if not prompts:
         raise ValueError("prompts must be non-empty")
 
+    wf_path = Path(workflow) if workflow else DEFAULT_COUNT_TILED_WORKFLOW
+    if not wf_path.is_file():
+        raise FileNotFoundError(
+            f"shared count workflow missing: {wf_path} "
+            "(edit/create under /srv/vythios/shared/comfy/user/default/workflows/)"
+        )
+
     comfy_input = Path(comfy_input)
     comfy_output = Path(comfy_output)
     comfy_input.mkdir(parents=True, exist_ok=True)
 
+    in_name = image_path.name
+    in_dest = comfy_input / in_name
+    if not in_dest.is_file() or in_dest.stat().st_size != image_path.stat().st_size:
+        shutil.copy2(image_path, in_dest)
+
     label = (label or prompts[0] or "objects").strip()
     try:
-        gx_s, gy_s = tile_grid.lower().split("x", 1)
+        gx_s, gy_s = str(tile_grid).lower().split("x", 1)
         grid_x, grid_y = max(1, int(gx_s)), max(1, int(gy_s))
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"invalid --tile-grid {tile_grid!r}, expected e.g. 2x2") from exc
 
-    canvas = _scale_to_max_side(Image.open(image_path), max_side)
-    cw, ch = canvas.size
-    grid_reason = "manual"
-    median_px = 0.0
-    total_probe_s = 0.0
+    drop = {"Note", "MarkdownNote"}
+    # SaveCountJSON may be absent until Comfy reloads SynthYOLO — strip if missing.
+    if "SaveCountJSON" not in object_info:
+        drop.add("SaveCountJSON")
 
-    if auto_grid:
-        probe_name = f"_probe_{uuid.uuid4().hex[:8]}.png"
-        probe_path = comfy_input / probe_name
-        canvas.save(probe_path)
-        try:
-            boxes, scores, _mp, secs, tmp_dir = _sam3_detect_raw(
-                probe_name,
-                text_prompt=prompts[0],
-                confidence=confidence,
-                comfy_output=comfy_output,
-                run_prompt=run_prompt,
-                checkpoint=checkpoint,
-                max_side=max(cw, ch, 64),
-                timeout=timeout,
-            )
-            total_probe_s = secs
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            filt = [
-                list(map(float, b[:4]))
-                for i, b in enumerate(boxes)
-                if isinstance(b, (list, tuple))
-                and len(b) >= 4
-                and (scores[i] if i < len(scores) else 1.0) >= float(min_score)
-            ]
-            median_px = median_short_side_px(filt)
-            grid_x, grid_y, tiles, grid_reason = choose_roi_tiling(
-                median_px,
-                len(filt),
-                filt,
-                cw,
-                ch,
-                overlap=float(tile_overlap),
-            )
-            print(
-                f"  auto-grid ROI: median_end_px={median_px:.1f} → {grid_x}x{grid_y} "
-                f"tiles={len(tiles)} ({grid_reason})",
-                flush=True,
-            )
-        finally:
-            try:
-                probe_path.unlink()
-            except OSError:
-                pass
-    else:
-        total_probe_s = 0.0
-        grid_x, grid_y, clamp_note = clamp_grid(
-            grid_x, grid_y, cw, ch, overlap=float(tile_overlap)
+    wf = _strip_ui_nodes(json.loads(wf_path.read_text(encoding="utf-8")), drop)
+    prompt = ui_to_api(wf, object_info)
+
+    load_id = _find_first(prompt, "LoadImage")
+    tiled_id = _find_first(prompt, "SAM3TiledCount")
+    save_id = _find_first(prompt, "SaveImage")
+    json_id = _find_first(prompt, "SaveCountJSON")
+    clahe_id = _find_first(prompt, "ImageCLAHE")
+    unsharp_id = _find_first(prompt, "ImageUnsharp")
+    scale_id = _find_first(prompt, "ImageScaleToMaxDimension")
+    load_sam_id = _find_first(prompt, "LoadSAM3Model")
+    if not load_id or not tiled_id or not save_id:
+        raise RuntimeError(
+            f"shared workflow {wf_path.name} missing LoadImage/SAM3TiledCount/SaveImage "
+            f"(have={[n.get('class_type') for n in prompt.values()]})"
         )
-        if clamp_note != "ok":
-            grid_reason = f"{grid_reason}; {clamp_note}"
-            print(f"  grid clamp: {grid_x}x{grid_y} ({clamp_note})", flush=True)
-        tiles = _make_tiles(cw, ch, grid_x, grid_y, tile_overlap)
 
-    nms_thr = default_nms_iou(grid_x, grid_y, nms_iou)
+    tmp_rel = f"synth_runs/_count_tiled_tmp_{uuid.uuid4().hex[:8]}"
+    tmp_dir = comfy_output / tmp_rel
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    # Detections in full-canvas coords; mask arrays stored in memory
-    all_boxes: list[list[float]] = []
-    all_scores: list[float] = []
-    all_masks: list[np.ndarray] = []  # HxW uint8 on full canvas
-    total_s = float(total_probe_s)
-    n_calls = 1 if auto_grid else 0
-    n_shape_rejected = 0
+    prompt[load_id]["inputs"]["image"] = in_name
+    if clahe_id:
+        prompt[clahe_id]["inputs"]["clip_limit"] = float(clahe)
+    if unsharp_id:
+        prompt[unsharp_id]["inputs"]["amount"] = float(unsharp)
+    if scale_id:
+        prompt[scale_id]["inputs"]["largest_size"] = int(max_side)
+        prompt[scale_id]["inputs"]["upscale_method"] = "lanczos"
+    if load_sam_id:
+        prompt[load_sam_id]["inputs"]["checkpoint"] = checkpoint
+        prompt[load_sam_id]["inputs"]["precision"] = "auto"
+        prompt[load_sam_id]["inputs"]["compile"] = False
 
-    for ti, (x0, y0, x1, y1) in enumerate(tiles):
-        tile_im = canvas.crop((x0, y0, x1, y1))
-        tile_name = f"_tile_{uuid.uuid4().hex[:8]}_{ti}.png"
-        tile_path = comfy_input / tile_name
-        tile_im.save(tile_path)
-        tw, th = tile_im.size
-        tile_max = max(tw, th)
-
-        for phrase in prompts:
-            n_calls += 1
-            print(
-                f"  tile[{ti+1}/{len(tiles)}] {phrase!r} …",
-                flush=True,
-            )
-            boxes, scores, mask_paths, secs, tmp_dir = _sam3_detect_raw(
-                tile_name,
-                text_prompt=phrase,
-                confidence=confidence,
-                comfy_output=comfy_output,
-                run_prompt=run_prompt,
-                checkpoint=checkpoint,
-                max_side=max(tile_max, 64),
-                timeout=timeout,
-            )
-            total_s += secs
-            try:
-                for i, box in enumerate(boxes):
-                    sc = scores[i] if i < len(scores) else 1.0
-                    if sc < float(min_score):
-                        continue
-                    fx = fy = 1.0
-                    mask_full = np.zeros((ch, cw), dtype=np.uint8)
-                    if i < len(mask_paths):
-                        m_img = Image.open(mask_paths[i]).convert("L")
-                        if m_img.size != (tw, th):
-                            fx = tw / m_img.width
-                            fy = th / m_img.height
-                            m_img = m_img.resize((tw, th), Image.NEAREST)
-                        mask_full[y0:y1, x0:x1] = np.asarray(m_img)
-                    sel = mask_full > 127
-                    if shape_filter and sel.any():
-                        if not _shape_ok(
-                            sel,
-                            max_aspect=max_aspect,
-                            min_extent=min_extent,
-                            min_area=min_area,
-                            max_area=max_area,
-                        ):
-                            n_shape_rejected += 1
-                            continue
-                    all_boxes.append(
-                        [
-                            box[0] * fx + x0,
-                            box[1] * fy + y0,
-                            box[2] * fx + x0,
-                            box[3] * fy + y0,
-                        ]
-                    )
-                    all_scores.append(float(sc))
-                    all_masks.append(mask_full)
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-
-        try:
-            tile_path.unlink()
-        except OSError:
-            pass
-
-    n_raw = len(all_boxes)
-    keep = _nms_keep_shared(
-        all_boxes,
-        all_scores,
-        float(nms_thr),
-        masks=all_masks,
-        mode=str(nms_mode),
-    )
-    n_nms_merged = n_raw - len(keep)
-    n = len(keep)
-
-    out = np.asarray(canvas).astype(np.float32)
-    for ki, idx in enumerate(keep):
-        sel = all_masks[idx] > 127
-        if not sel.any():
-            bx0, by0, bx1, by1 = [int(v) for v in all_boxes[idx]]
-            bx0, by0 = max(0, bx0), max(0, by0)
-            bx1, by1 = min(cw, bx1), min(ch, by1)
-            if bx1 > bx0 and by1 > by0:
-                sel = np.zeros((ch, cw), dtype=bool)
-                sel[by0:by1, bx0:bx1] = True
-            else:
-                continue
-        c = _OVERLAY_COLORS[ki % len(_OVERLAY_COLORS)]
-        for ch_i in range(3):
-            out[..., ch_i][sel] = out[..., ch_i][sel] * 0.45 + c[ch_i] * 0.55
-
-    summary = f"{label}: {n}"
-    pil = _draw_count_label(Image.fromarray(out.astype(np.uint8)), summary)
-    out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    pil.save(out_path)
-
-    # leftover sweep
-    sr = Path(comfy_output) / "synth_runs"
-    if sr.is_dir():
-        for d in sr.glob("_tile_tmp_*"):
-            shutil.rmtree(d, ignore_errors=True)
-
-    return {
-        "n_masks": n,
-        "summary": summary,
-        "overlay": str(out_path),
-        "prompt": prompts[0],
-        "prompts": prompts,
+    # Only patch keys accepted by the live node schema (ui_to_api already filtered).
+    tin = prompt[tiled_id]["inputs"]
+    patch = {
+        "text_prompts": "\n".join(prompts),
+        "confidence_threshold": float(confidence),
         "label": label,
-        "confidence": confidence,
-        "max_side": max_side,
-        "checkpoint": checkpoint,
-        "tile_grid": f"{grid_x}x{grid_y}",
-        "tile_overlap": tile_overlap,
-        "n_tiles": len(tiles),
-        "n_calls": n_calls,
-        "n_raw_dets": n_raw,
-        "n_shape_rejected": n_shape_rejected,
-        "n_nms_merged": n_nms_merged,
-        "shape_filter": shape_filter,
-        "max_aspect": max_aspect,
-        "min_extent": min_extent,
-        "min_area": min_area,
-        "max_area": max_area,
-        "nms_iou": nms_thr,
-        "nms_mode": nms_mode,
-        "auto_grid": auto_grid,
-        "grid_reason": grid_reason,
-        "median_end_px": round(median_px, 2),
-        "total_s": round(total_s, 2),
+        "auto_grid": bool(auto_grid),
+        "grid_x": int(grid_x),
+        "grid_y": int(grid_y),
+        "tile_overlap": float(tile_overlap),
+        "nms_iou": 0.0 if nms_iou is None else float(nms_iou),
+        "nms_mode": str(nms_mode),
+        "shape_filter": bool(shape_filter),
+        "max_aspect": float(max_aspect),
+        "min_extent": float(min_extent),
+        "min_area": int(min_area),
+        "max_area": int(max_area),
+        "min_score": float(min_score),
+        "max_side": 0,  # scaling already done upstream in the workflow
+        "max_detections": -1,
+        "centroid_dedup_px": float(centroid_dedup_px),
     }
+    for key, val in patch.items():
+        if key in tin:
+            tin[key] = val
+
+    prompt[save_id]["inputs"]["filename_prefix"] = f"{tmp_rel}/count"
+    if json_id:
+        jin = prompt[json_id]["inputs"]
+        if "filename_prefix" in jin:
+            jin["filename_prefix"] = f"{tmp_rel}/count"
+    print(
+        f"  shared workflow {wf_path.name} → SAM3TiledCount "
+        f"auto_grid={auto_grid} thr={confidence} clahe={clahe} unsharp={unsharp} "
+        f"centroid_dedup_px={centroid_dedup_px} "
+        f"(centroid_dedup wired={'centroid_dedup_px' in tin})",
+        flush=True,
+    )
+
+    try:
+        res = run_prompt(prompt, timeout=timeout)
+        hist_out = (res.get("history") or {}).get("outputs") or {}
+
+        # Overlay PNG from SaveImage
+        overlay_src: Path | None = None
+        for node_out in hist_out.values():
+            for img in node_out.get("images") or []:
+                sub = img.get("subfolder") or ""
+                p = (
+                    comfy_output / sub / img["filename"]
+                    if sub
+                    else comfy_output / img["filename"]
+                )
+                if p.is_file():
+                    overlay_src = p
+                    break
+            if overlay_src is not None:
+                break
+        if overlay_src is None:
+            hits = sorted(tmp_dir.glob("count*.png"))
+            overlay_src = hits[0] if hits else None
+        if overlay_src is None or not overlay_src.is_file():
+            raise RuntimeError("SAM3TiledCount workflow produced no SaveImage output")
+
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(overlay_src, out_path)
+
+        count_n = None
+        summary = None
+        boxes_json = "[]"
+        scores_json = "[]"
+        ui_text = ""
+        tiled_out = hist_out.get(str(tiled_id)) or hist_out.get(tiled_id) or {}
+        if tiled_out.get("text"):
+            ui_text = str(tiled_out["text"][0])
+        # Some Comfy builds expose INT count on OUTPUT_NODE ui
+        for key in ("count", "INT", "int"):
+            vals = tiled_out.get(key) or []
+            if vals and count_n is None:
+                try:
+                    count_n = int(vals[0])
+                except (TypeError, ValueError):
+                    pass
+        if tiled_out.get("boxes"):
+            boxes_json = str(tiled_out["boxes"][0])
+        if tiled_out.get("scores"):
+            scores_json = str(tiled_out["scores"][0])
+
+        if not ui_text:
+            for node_out in hist_out.values():
+                vals = node_out.get("text") or []
+                if vals and ":" in str(vals[0]):
+                    ui_text = str(vals[0])
+                    break
+
+        if ui_text:
+            # e.g. "circular metal end: 118  (raw=... reason=...)"
+            head = ui_text.split("  (", 1)[0].strip()
+            summary = head
+            if count_n is None:
+                try:
+                    count_n = int(head.rsplit(":", 1)[-1].strip())
+                except ValueError:
+                    pass
+
+        count_json_path = None
+        if json_id:
+            hits = sorted(tmp_dir.glob("count*.json"))
+            src_json = hits[0] if hits else None
+            if src_json and src_json.is_file():
+                dest_json = out_path.parent / "count.json"
+                shutil.copy2(src_json, dest_json)
+                try:
+                    payload = json.loads(dest_json.read_text(encoding="utf-8"))
+                    if count_n is None and "count" in payload:
+                        count_n = int(payload["count"])
+                    if not summary and payload.get("summary"):
+                        summary = str(payload["summary"])
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+                count_json_path = dest_json
+
+        if count_n is None:
+            count_n = 0
+            summary = summary or f"{label}: 0"
+
+        return {
+            "n_masks": int(count_n),
+            "summary": summary or f"{label}: {count_n}",
+            "overlay": str(out_path),
+            "count_json": str(count_json_path) if count_json_path else None,
+            "prompt": prompts[0],
+            "prompts": prompts,
+            "label": label,
+            "confidence": confidence,
+            "max_side": max_side,
+            "checkpoint": checkpoint,
+            "tile_grid": f"{grid_x}x{grid_y}",
+            "tile_overlap": tile_overlap,
+            "n_tiles": None,
+            "n_calls": None,
+            "n_raw_dets": None,
+            "n_shape_rejected": None,
+            "n_nms_merged": None,
+            "shape_filter": shape_filter,
+            "max_aspect": max_aspect,
+            "min_extent": min_extent,
+            "min_area": min_area,
+            "max_area": max_area,
+            "nms_iou": nms_iou,
+            "nms_mode": nms_mode,
+            "auto_grid": auto_grid,
+            "centroid_dedup_px": float(centroid_dedup_px),
+            "grid_reason": ui_text or "via_shared_sam3_count_tiled",
+            "median_end_px": None,
+            "clahe": float(clahe),
+            "unsharp": float(unsharp),
+            "workflow": str(wf_path),
+            "boxes": boxes_json,
+            "scores": scores_json,
+            "total_s": res.get("total_s"),
+        }
+    finally:
+        if tmp_dir.is_dir():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
