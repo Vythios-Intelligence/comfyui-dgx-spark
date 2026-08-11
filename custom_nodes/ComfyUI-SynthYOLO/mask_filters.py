@@ -128,6 +128,113 @@ def choose_grid(median_end_px: float, n_dets: int = 0) -> tuple[int, int, str]:
     return 5, 5, f"median_end_px={m:.1f}<20 → 5x5"
 
 
+def boxes_union_roi(
+    boxes: list[list[float]],
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    pad_frac: float = 0.12,
+) -> tuple[int, int, int, int]:
+    """Padded axis-aligned union of probe boxes, clipped to canvas."""
+    if not boxes:
+        return 0, 0, int(canvas_w), int(canvas_h)
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for b in boxes:
+        if not isinstance(b, (list, tuple)) or len(b) < 4:
+            continue
+        x0, y0, x1, y1 = [float(v) for v in b[:4]]
+        if x1 <= x0 or y1 <= y0:
+            continue
+        xs0.append(x0)
+        ys0.append(y0)
+        xs1.append(x1)
+        ys1.append(y1)
+    if not xs0:
+        return 0, 0, int(canvas_w), int(canvas_h)
+    x0, y0, x1, y1 = min(xs0), min(ys0), max(xs1), max(ys1)
+    bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+    pad = float(pad_frac) * max(bw, bh)
+    rx0 = max(0, int(x0 - pad))
+    ry0 = max(0, int(y0 - pad))
+    rx1 = min(int(canvas_w), int(x1 + pad + 0.5))
+    ry1 = min(int(canvas_h), int(y1 + pad + 0.5))
+    if rx1 - rx0 < MIN_TILE_PX or ry1 - ry0 < MIN_TILE_PX:
+        return 0, 0, int(canvas_w), int(canvas_h)
+    return rx0, ry0, rx1, ry1
+
+
+def choose_roi_tiling(
+    median_end_px: float,
+    n_dets: int,
+    boxes: list[list[float]],
+    canvas_w: int,
+    canvas_h: int,
+    *,
+    overlap: float = 0.25,
+    pad_frac: float = 0.12,
+    dense_count: int = 40,
+) -> tuple[int, int, list[tuple[int, int, int, int]], str]:
+    """Probe-driven ROI tiling (SAM3Count-style density → local grid).
+
+    Returns (grid_x, grid_y, tiles_in_full_coords, reason).
+    """
+    gx, gy, reason = choose_grid(median_end_px, n_dets=n_dets)
+    # Dense scenes with medium-sized objects still benefit from local tiles.
+    if gx == 1 and gy == 1 and n_dets >= int(dense_count) and float(median_end_px) < 60:
+        gx, gy = 2, 2
+        reason = f"{reason}; dense_n={n_dets}→2x2"
+
+    if gx <= 1 and gy <= 1:
+        return 1, 1, [(0, 0, int(canvas_w), int(canvas_h))], reason
+
+    rx0, ry0, rx1, ry1 = boxes_union_roi(
+        boxes, canvas_w, canvas_h, pad_frac=pad_frac
+    )
+    rw, rh = rx1 - rx0, ry1 - ry0
+    # If ROI covers nearly the whole canvas, tile the full image.
+    full_cov = (rw * rh) >= 0.85 * float(max(1, canvas_w * canvas_h))
+    if full_cov or n_dets == 0:
+        gx, gy, clamp_note = clamp_grid(gx, gy, canvas_w, canvas_h, overlap=overlap)
+        tiles = make_tiles(canvas_w, canvas_h, gx, gy, overlap)
+        if clamp_note != "ok":
+            reason = f"{reason}; {clamp_note}"
+        return gx, gy, tiles, f"{reason}; roi=full"
+
+    gx, gy, clamp_note = clamp_grid(gx, gy, rw, rh, overlap=overlap)
+    local = make_tiles(rw, rh, gx, gy, overlap)
+    tiles = [(x0 + rx0, y0 + ry0, x1 + rx0, y1 + ry0) for x0, y0, x1, y1 in local]
+    if clamp_note != "ok":
+        reason = f"{reason}; {clamp_note}"
+    reason = f"{reason}; roi={rx0},{ry0},{rx1},{ry1}"
+    return gx, gy, tiles, reason
+
+
+def centroid_dedup_keep(
+    boxes: list[list[float]],
+    scores: list[float],
+    *,
+    min_dist_px: float,
+) -> list[int]:
+    """Drop lower-score boxes whose centroid is within min_dist_px of a kept one."""
+    if min_dist_px <= 0 or not boxes:
+        return list(range(len(boxes)))
+    order = sorted(range(len(boxes)), key=lambda i: scores[i], reverse=True)
+    keep: list[int] = []
+    cents: list[tuple[float, float]] = []
+    thr2 = float(min_dist_px) ** 2
+    for i in order:
+        b = boxes[i]
+        if not isinstance(b, (list, tuple)) or len(b) < 4:
+            continue
+        cx = 0.5 * (float(b[0]) + float(b[2]))
+        cy = 0.5 * (float(b[1]) + float(b[3]))
+        if any((cx - ox) ** 2 + (cy - oy) ** 2 < thr2 for ox, oy in cents):
+            continue
+        keep.append(i)
+        cents.append((cx, cy))
+    return keep
+
+
 def clamp_grid(
     grid_x: int,
     grid_y: int,

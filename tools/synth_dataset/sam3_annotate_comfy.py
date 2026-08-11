@@ -23,7 +23,7 @@ if _SYNTH_NODE.is_dir() and str(_SYNTH_NODE) not in sys.path:
 from lib.complete_labels import complete_absence_labels  # noqa: E402
 from lib.synonyms import ROOT_IGNORE, sam3_classes_for  # noqa: E402
 from mask_filters import (  # noqa: E402
-    choose_grid,
+    choose_roi_tiling,
     clamp_grid,
     default_nms_iou,
     make_tiles as _make_tiles,
@@ -685,9 +685,17 @@ def run_count_tiled_multiprompt(
                 and (scores[i] if i < len(scores) else 1.0) >= float(min_score)
             ]
             median_px = median_short_side_px(filt)
-            grid_x, grid_y, grid_reason = choose_grid(median_px, n_dets=len(filt))
+            grid_x, grid_y, tiles, grid_reason = choose_roi_tiling(
+                median_px,
+                len(filt),
+                filt,
+                cw,
+                ch,
+                overlap=float(tile_overlap),
+            )
             print(
-                f"  auto-grid: median_end_px={median_px:.1f} → {grid_x}x{grid_y} ({grid_reason})",
+                f"  auto-grid ROI: median_end_px={median_px:.1f} → {grid_x}x{grid_y} "
+                f"tiles={len(tiles)} ({grid_reason})",
                 flush=True,
             )
         finally:
@@ -697,16 +705,15 @@ def run_count_tiled_multiprompt(
                 pass
     else:
         total_probe_s = 0.0
-
-    grid_x, grid_y, clamp_note = clamp_grid(
-        grid_x, grid_y, cw, ch, overlap=float(tile_overlap)
-    )
-    if clamp_note != "ok":
-        grid_reason = f"{grid_reason}; {clamp_note}"
-        print(f"  grid clamp: {grid_x}x{grid_y} ({clamp_note})", flush=True)
+        grid_x, grid_y, clamp_note = clamp_grid(
+            grid_x, grid_y, cw, ch, overlap=float(tile_overlap)
+        )
+        if clamp_note != "ok":
+            grid_reason = f"{grid_reason}; {clamp_note}"
+            print(f"  grid clamp: {grid_x}x{grid_y} ({clamp_note})", flush=True)
+        tiles = _make_tiles(cw, ch, grid_x, grid_y, tile_overlap)
 
     nms_thr = default_nms_iou(grid_x, grid_y, nms_iou)
-    tiles = _make_tiles(cw, ch, grid_x, grid_y, tile_overlap)
 
     # Detections in full-canvas coords; mask arrays stored in memory
     all_boxes: list[list[float]] = []

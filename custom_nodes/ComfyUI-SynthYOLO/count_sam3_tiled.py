@@ -20,7 +20,8 @@ from PIL import Image
 from .count_sam3 import _annotate
 from .mask_filters import (
     MAX_GRID,
-    choose_grid,
+    centroid_dedup_keep,
+    choose_roi_tiling,
     clamp_grid,
     default_nms_iou,
     make_tiles,
@@ -150,8 +151,8 @@ class SAM3TiledCount:
                 "auto_grid": (
                     "BOOLEAN",
                     {
-                        "default": False,
-                        "tooltip": "Probe 1x1 then pick grid (max 5x5) from end size.",
+                        "default": True,
+                        "tooltip": "Probe 1x1 then ROI-density tiling (max 5x5).",
                     },
                 ),
                 "grid_x": ("INT", {"default": 2, "min": 1, "max": MAX_GRID, "step": 1}),
@@ -177,7 +178,7 @@ class SAM3TiledCount:
                 "shape_filter": ("BOOLEAN", {"default": True}),
                 "max_aspect": (
                     "FLOAT",
-                    {"default": 3.0, "min": 1.0, "max": 20.0, "step": 0.1},
+                    {"default": 5.0, "min": 1.0, "max": 20.0, "step": 0.1},
                 ),
                 "min_extent": (
                     "FLOAT",
@@ -202,6 +203,16 @@ class SAM3TiledCount:
                 "max_detections": (
                     "INT",
                     {"default": -1, "min": -1, "max": 500, "step": 1},
+                ),
+                "centroid_dedup_px": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 200.0,
+                        "step": 1.0,
+                        "tooltip": "After NMS, drop lower-score dets within this centroid distance (0=off).",
+                    },
                 ),
             },
         }
@@ -233,6 +244,7 @@ class SAM3TiledCount:
         min_score: float = 0.0,
         max_side: int = 0,
         max_detections: int = -1,
+        centroid_dedup_px: float = 0.0,
     ):
         prompts = _parse_prompts(text_prompts)
         if not prompts:
@@ -247,9 +259,11 @@ class SAM3TiledCount:
         grid_reason = "manual"
         median_px = 0.0
         gx, gy = int(grid_x), int(grid_y)
+        tiles: list[tuple[int, int, int, int]]
+        reuse_probe = False
+        probe_pack = None
 
         if auto_grid:
-            # Probe full image once with first prompt
             probe_masks, probe_boxes, probe_scores = _run_grounding(
                 sam3_cls,
                 sam3_model_config,
@@ -258,7 +272,6 @@ class SAM3TiledCount:
                 prompts[0],
                 max_detections,
             )
-            # Apply shape filter lightly for size estimate
             filt_boxes: list[list[float]] = []
             for i, box in enumerate(probe_boxes):
                 if not isinstance(box, (list, tuple)) or len(box) < 4:
@@ -268,16 +281,27 @@ class SAM3TiledCount:
                     continue
                 filt_boxes.append([float(v) for v in box[:4]])
             median_px = median_short_side_px(filt_boxes)
-            gx, gy, grid_reason = choose_grid(median_px, n_dets=len(filt_boxes))
-            del probe_masks
-
-        gx, gy, clamp_note = clamp_grid(gx, gy, cw, ch, overlap=float(tile_overlap))
-        if clamp_note != "ok":
-            grid_reason = f"{grid_reason}; {clamp_note}"
+            gx, gy, tiles, grid_reason = choose_roi_tiling(
+                median_px,
+                len(filt_boxes),
+                filt_boxes,
+                cw,
+                ch,
+                overlap=float(tile_overlap),
+            )
+            if gx <= 1 and gy <= 1 and len(prompts) == 1:
+                reuse_probe = True
+                probe_pack = (probe_masks, probe_boxes, probe_scores)
+            else:
+                del probe_masks
+        else:
+            gx, gy, clamp_note = clamp_grid(gx, gy, cw, ch, overlap=float(tile_overlap))
+            if clamp_note != "ok":
+                grid_reason = f"{grid_reason}; {clamp_note}"
+            tiles = make_tiles(cw, ch, gx, gy, float(tile_overlap))
 
         nms_thr = default_nms_iou(gx, gy, None if float(nms_iou) <= 0 else float(nms_iou))
-        tiles = make_tiles(cw, ch, gx, gy, float(tile_overlap))
-        n_jobs = len(tiles) * len(prompts)
+        n_jobs = 1 if reuse_probe else len(tiles) * len(prompts)
 
         all_boxes: list[list[float]] = []
         all_scores: list[float] = []
@@ -291,91 +315,101 @@ class SAM3TiledCount:
         except Exception:  # noqa: BLE001
             pbar = None
 
-        job = 0
-        for ti, (x0, y0, x1, y1) in enumerate(tiles):
-            tile_pil = pil.crop((x0, y0, x1, y1))
-            tw, th = tile_pil.size
-            tile_tensor = _pil_to_image_tensor(tile_pil)
-            for phrase in prompts:
-                job += 1
-                log.info(
-                    "SAM3TiledCount tile %d/%d prompt %r (%d/%d) grid=%dx%d",
-                    ti + 1,
-                    len(tiles),
-                    phrase,
-                    job,
-                    n_jobs,
-                    gx,
-                    gy,
-                )
-                masks, boxes, scores = _run_grounding(
-                    sam3_cls,
-                    sam3_model_config,
-                    tile_tensor,
-                    confidence_threshold,
-                    phrase,
-                    max_detections,
-                )
-                if pbar is not None:
-                    pbar.update(1)
+        def _ingest_tile(masks, boxes, scores, x0, y0, x1, y1):
+            nonlocal n_shape_rejected
+            tw, th = x1 - x0, y1 - y0
+            mask_np = None
+            if isinstance(masks, torch.Tensor) and masks.numel() > 0:
+                m = masks.detach().cpu().float()
+                if m.dim() == 2:
+                    m = m.unsqueeze(0)
+                while m.dim() > 3:
+                    m = m.squeeze(1)
+                if m.shape[0] == 1 and (not boxes) and float(m.max()) <= 0.5:
+                    m = m[:0]
+                mask_np = m.numpy()
 
-                mask_np = None
-                if isinstance(masks, torch.Tensor) and masks.numel() > 0:
-                    m = masks.detach().cpu().float()
-                    if m.dim() == 2:
-                        m = m.unsqueeze(0)
-                    while m.dim() > 3:
-                        m = m.squeeze(1)
-                    if m.shape[0] == 1 and (not boxes) and float(m.max()) <= 0.5:
-                        m = m[:0]
-                    mask_np = m.numpy()
-
-                n_det = max(len(boxes), 0 if mask_np is None else mask_np.shape[0])
-                for i in range(n_det):
-                    sc = float(scores[i]) if i < len(scores) else 1.0
-                    if sc < float(min_score):
+            n_det = max(len(boxes), 0 if mask_np is None else mask_np.shape[0])
+            for i in range(n_det):
+                sc = float(scores[i]) if i < len(scores) else 1.0
+                if sc < float(min_score):
+                    continue
+                fx = fy = 1.0
+                mask_full = np.zeros((ch, cw), dtype=np.uint8)
+                if mask_np is not None and i < mask_np.shape[0]:
+                    mi = mask_np[i]
+                    if mi.shape != (th, tw):
+                        mi_img = Image.fromarray((mi > 0.5).astype(np.uint8) * 255)
+                        fx = tw / max(1, mi_img.width)
+                        fy = th / max(1, mi_img.height)
+                        mi_img = mi_img.resize((tw, th), Image.NEAREST)
+                        mi = np.asarray(mi_img).astype(np.float32) / 255.0
+                    mask_full[y0:y1, x0:x1] = (mi > 0.5).astype(np.uint8) * 255
+                sel = mask_full > 127
+                if shape_filter and sel.any():
+                    if not shape_ok(
+                        sel,
+                        max_aspect=float(max_aspect),
+                        min_extent=float(min_extent),
+                        min_area=int(min_area),
+                        max_area=int(max_area),
+                    ):
+                        n_shape_rejected += 1
                         continue
-                    fx = fy = 1.0
-                    mask_full = np.zeros((ch, cw), dtype=np.uint8)
-                    if mask_np is not None and i < mask_np.shape[0]:
-                        mi = mask_np[i]
-                        if mi.shape != (th, tw):
-                            mi_img = Image.fromarray((mi > 0.5).astype(np.uint8) * 255)
-                            fx = tw / mi_img.width
-                            fy = th / mi_img.height
-                            mi_img = mi_img.resize((tw, th), Image.NEAREST)
-                            mi = np.asarray(mi_img).astype(np.float32) / 255.0
-                        mask_full[y0:y1, x0:x1] = (mi > 0.5).astype(np.uint8) * 255
-                    sel = mask_full > 127
-                    if shape_filter and sel.any():
-                        if not shape_ok(
-                            sel,
-                            max_aspect=float(max_aspect),
-                            min_extent=float(min_extent),
-                            min_area=int(min_area),
-                            max_area=int(max_area),
-                        ):
-                            n_shape_rejected += 1
-                            continue
-                    if i < len(boxes) and isinstance(boxes[i], (list, tuple)) and len(boxes[i]) >= 4:
-                        bx0, by0, bx1, by1 = [float(v) for v in boxes[i][:4]]
-                        if max(bx0, by0, bx1, by1) <= 1.5:
-                            bx0, bx1 = bx0 * tw, bx1 * tw
-                            by0, by1 = by0 * th, by1 * th
-                        box = [bx0 * fx + x0, by0 * fy + y0, bx1 * fx + x0, by1 * fy + y0]
-                    else:
-                        ys, xs = np.where(sel)
-                        if len(xs) == 0:
-                            continue
-                        box = [
-                            float(xs.min()),
-                            float(ys.min()),
-                            float(xs.max()) + 1,
-                            float(ys.max()) + 1,
-                        ]
-                    all_boxes.append(box)
-                    all_scores.append(sc)
-                    all_masks.append(mask_full)
+                if i < len(boxes) and isinstance(boxes[i], (list, tuple)) and len(boxes[i]) >= 4:
+                    bx0, by0, bx1, by1 = [float(v) for v in boxes[i][:4]]
+                    if max(bx0, by0, bx1, by1) <= 1.5:
+                        bx0, bx1 = bx0 * tw, bx1 * tw
+                        by0, by1 = by0 * th, by1 * th
+                    box = [bx0 * fx + x0, by0 * fy + y0, bx1 * fx + x0, by1 * fy + y0]
+                else:
+                    ys, xs = np.where(sel)
+                    if len(xs) == 0:
+                        continue
+                    box = [
+                        float(xs.min()),
+                        float(ys.min()),
+                        float(xs.max()) + 1,
+                        float(ys.max()) + 1,
+                    ]
+                all_boxes.append(box)
+                all_scores.append(sc)
+                all_masks.append(mask_full)
+
+        if reuse_probe and probe_pack is not None:
+            log.info("SAM3TiledCount reuse probe (1x1) reason=%s", grid_reason)
+            pm, pb, ps = probe_pack
+            _ingest_tile(pm, pb, ps, 0, 0, cw, ch)
+            if pbar is not None:
+                pbar.update(1)
+        else:
+            job = 0
+            for ti, (x0, y0, x1, y1) in enumerate(tiles):
+                tile_pil = pil.crop((x0, y0, x1, y1))
+                tile_tensor = _pil_to_image_tensor(tile_pil)
+                for phrase in prompts:
+                    job += 1
+                    log.info(
+                        "SAM3TiledCount tile %d/%d prompt %r (%d/%d) grid=%dx%d",
+                        ti + 1,
+                        len(tiles),
+                        phrase,
+                        job,
+                        n_jobs,
+                        gx,
+                        gy,
+                    )
+                    masks, boxes, scores = _run_grounding(
+                        sam3_cls,
+                        sam3_model_config,
+                        tile_tensor,
+                        confidence_threshold,
+                        phrase,
+                        max_detections,
+                    )
+                    if pbar is not None:
+                        pbar.update(1)
+                    _ingest_tile(masks, boxes, scores, x0, y0, x1, y1)
 
         n_raw = len(all_boxes)
         keep = nms_keep(
@@ -386,6 +420,13 @@ class SAM3TiledCount:
             mode=str(nms_mode),
         )
         n_nms_merged = n_raw - len(keep)
+        if float(centroid_dedup_px) > 0 and keep:
+            kept_boxes = [all_boxes[i] for i in keep]
+            kept_scores = [all_scores[i] for i in keep]
+            sub = centroid_dedup_keep(
+                kept_boxes, kept_scores, min_dist_px=float(centroid_dedup_px)
+            )
+            keep = [keep[i] for i in sub]
         n = len(keep)
         label = (label or prompts[0] or "objects").strip()
         summary = f"{label}: {n}"

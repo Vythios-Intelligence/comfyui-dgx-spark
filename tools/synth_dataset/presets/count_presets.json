@@ -1,0 +1,47 @@
+{
+  "rebar_ends": {
+    "prompt": "circular metal end",
+    "label": "circular metal end",
+    "confidence": 0.15,
+    "max_aspect": 5.0,
+    "min_extent": 0.25,
+    "clahe": 0.0,
+    "unsharp": 0.0,
+    "auto_grid": true,
+    "max_side": 1280,
+    "shape_filter": true,
+    "nms_mode": "hybrid",
+    "centroid_dedup_px": 0.0,
+    "notes": "Default production preset. Soft DoF: try unsharp=0.35 if edges are blurry."
+  },
+  "brick_faces": {
+    "prompt": "brick",
+    "label": "brick",
+    "confidence": 0.15,
+    "max_aspect": 3.0,
+    "min_extent": 0.25,
+    "clahe": 0.0,
+    "unsharp": 0.0,
+    "auto_grid": true,
+    "max_side": 1280,
+    "shape_filter": true,
+    "nms_mode": "hybrid",
+    "centroid_dedup_px": 0.0,
+    "notes": "Sun-blown faces: try clahe=2.0. Avoid long prompts like 'concrete paving brick'."
+  },
+  "rebar_ends_soft": {
+    "prompt": "circular metal end",
+    "label": "circular metal end",
+    "confidence": 0.15,
+    "max_aspect": 5.0,
+    "min_extent": 0.25,
+    "clahe": 0.0,
+    "unsharp": 0.35,
+    "auto_grid": true,
+    "max_side": 1280,
+    "shape_filter": true,
+    "nms_mode": "hybrid",
+    "centroid_dedup_px": 0.0,
+    "notes": "Same as rebar_ends with mild unsharp for soft DoF."
+  }
+}

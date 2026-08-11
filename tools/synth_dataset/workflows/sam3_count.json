@@ -1,6 +1,6 @@
 {
-  "last_node_id": 7,
-  "last_link_id": 8,
+  "last_node_id": 8,
+  "last_link_id": 12,
   "nodes": [
     {
       "id": 1,
@@ -79,7 +79,7 @@
         {"name": "scores", "type": "STRING", "links": [6], "slot_index": 3}
       ],
       "properties": {"Node name for S&R": "SAM3Grounding"},
-      "widgets_values": [0.2, "object", -1],
+      "widgets_values": [0.15, "circular metal end", -1],
       "title": "SAM3 Text Segmentation"
     },
     {
@@ -97,19 +97,19 @@
         {"name": "boxes", "type": "STRING", "link": 5}
       ],
       "outputs": [
-        {"name": "count", "type": "INT", "links": null, "slot_index": 0},
-        {"name": "summary", "type": "STRING", "links": null, "slot_index": 1},
+        {"name": "count", "type": "INT", "links": [9], "slot_index": 0},
+        {"name": "summary", "type": "STRING", "links": [10], "slot_index": 1},
         {"name": "image", "type": "IMAGE", "links": [7], "slot_index": 2}
       ],
       "properties": {"Node name for S&R": "CountSAM3Detections"},
-      "widgets_values": ["objects", 0.0, true, 3.0, 0.25, 0, 0],
+      "widgets_values": ["circular metal end", 0.0, true, 5.0, 0.25, 0, 0],
       "title": "Count SAM3 Detections"
     },
     {
       "id": 5,
       "type": "SaveImage",
       "pos": [1140, 80],
-      "size": [360, 350],
+      "size": [360, 280],
       "flags": {},
       "order": 5,
       "mode": 0,
@@ -119,7 +119,28 @@
       "outputs": [],
       "properties": {"Node name for S&R": "SaveImage"},
       "widgets_values": ["synth_runs/sam3_count/count"],
-      "title": "Count (masks only)"
+      "title": "Count overlay PNG"
+    },
+    {
+      "id": 8,
+      "type": "SaveCountJSON",
+      "pos": [1140, 400],
+      "size": [360, 220],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {"name": "count", "type": "INT", "link": 9},
+        {"name": "summary", "type": "STRING", "link": 10},
+        {"name": "boxes", "type": "STRING", "link": 11},
+        {"name": "scores", "type": "STRING", "link": 12}
+      ],
+      "outputs": [
+        {"name": "path", "type": "STRING", "links": null, "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "SaveCountJSON"},
+      "widgets_values": ["synth_runs/sam3_count/count", ""],
+      "title": "Count JSON"
     },
     {
       "id": 6,
@@ -127,13 +148,13 @@
       "pos": [0, 700],
       "size": [560, 180],
       "flags": {},
-      "order": 6,
+      "order": 7,
       "mode": 0,
       "inputs": [],
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "ATAJO 1x1 (sin tiling). Para uso diario preferir sam3_count_tiled.\n\nPresets:\n• rebar limpio: prompt=circular metal end | thr 0.18 | max_aspect 3\n• brick: prompt=brick | thr 0.15 | max_aspect 3\n• rebar con angulo: max_aspect 5 (o usa sam3_count_tiled)\n\nPrompt corto > largo. Shape filter ON.\nSalida: output/synth_runs/sam3_count/"
+        "ATAJO 1x1 (sin tiling). Uso diario: sam3_count_tiled.\nDefaults alineados con preset rebar_ends.\nPreferir prompts cortos. Shape filter ON, max_aspect 5."
       ]
     }
   ],
@@ -145,12 +166,16 @@
     [5, 3, 2, 4, 3, "STRING"],
     [6, 3, 3, 4, 0, "STRING"],
     [7, 4, 2, 5, 0, "IMAGE"],
-    [8, 7, 0, 4, 1, "IMAGE"]
+    [8, 7, 0, 4, 1, "IMAGE"],
+    [9, 4, 0, 8, 0, "INT"],
+    [10, 4, 1, 8, 1, "STRING"],
+    [11, 3, 2, 8, 2, "STRING"],
+    [12, 3, 3, 8, 3, "STRING"]
   ],
   "groups": [],
   "config": {},
   "extra": {
-    "note": "1x1 shortcut. Prefer sam3_count_tiled for daily counting (auto_grid + CLAHE/unsharp)."
+    "note": "1x1 shortcut aligned with rebar_ends preset. Prefer sam3_count_tiled."
   },
   "version": 0.4
 }

@@ -8,14 +8,17 @@ Internal smoke tooling for DGX Spark. **Staging only — never merges into train
 tools/synth_dataset/
   run_multiangle_coco.py      # CLI: coco | label | masks | count | record(stub)
   sam3_annotate_comfy.py      # ComfyUI-SAM3-DGX-Spark → YOLO / masks / count
-  sync_workflows.sh           # Comfy ↔ repo (3 JSON whitelist only)
+  sync_workflows.sh           # link|status (single-copy symlinks) + pull/push escapes
+  presets/count_presets.json  # rebar_ends / brick_faces / …
+  eval/                       # manual_counts.csv + run_count_bench.py
+  AUDIT_SAM3_COUNT.md         # technical audit + change log
   ontologies/construction_ppe.json
   lib/
-  workflows/                  # mirror of Comfy user/default/workflows (whitelist)
+  workflows/                  # canonical git workflows (Comfy path is symlink)
 ```
 
-**Canonical workflows:** `/srv/vythios/shared/comfy/user/default/workflows/`  
-Sync: `./tools/synth_dataset/sync_workflows.sh pull|push|status`
+**Canonical workflows (git):** `tools/synth_dataset/workflows/`  
+Comfy UI loads them via symlink: `./tools/synth_dataset/sync_workflows.sh link`
 
 ## Prerequisites
 
@@ -61,50 +64,45 @@ Per-instance mask PNGs are temporary and deleted after the overlay is built.
 ## Open-vocab count (UI or CLI)
 
 **Canonical UI workflow:** `sam3_count_tiled`  
-(preproceso CLAHE + unsharp → upscale 1280 → `SAM3TiledCount` con `auto_grid` → un PNG).
+(preprocess **OFF** by default → upscale 1280 → ROI `SAM3TiledCount` → PNG + `count.json`).
 
 `sam3_count` queda como **atajo 1×1** (sin tiling) para escenas simples.
 
-### Presets (prompt corto > frase larga)
+### Presets (`presets/count_presets.json`)
 
-| Escena | prompt | thr | max_aspect | grid |
+| Escena | prompt | thr | max_aspect | preprocess default |
 |---|---|---|---|---|
-| **rebar_ends** (puntas; perspectiva/ángulo) | `circular metal end` | 0.12–0.15 | **5.0** (elipses) | auto / 2–5 |
-| **rebar** limpio / puntas grandes | `circular metal end` | 0.18 | 3.0 | 1×1 |
-| **brick_faces** (solo caras visibles) | `brick` | 0.15 | 3.0 | auto (~2×2) |
+| **rebar_ends** | `circular metal end` | 0.15 | **5.0** | off |
+| **rebar_ends_soft** | same | 0.15 | 5.0 | unsharp 0.35 |
+| **brick_faces** | `brick` | 0.15 | 3.0 | off (CLAHE 2.0 if sun-blown) |
 
 Evitar prompts largos tipo `concrete paving brick` (fragmentan textura → sobrecuento).
-
-Preproceso (bypass: `clip_limit=0` / `amount=0`):
-- **CLAHE** — caras quemadas por sol (ladrillos).
-- **Unsharp** suave — bordes blandos (rebar con DoF).
 
 ### CLI
 
 ```bash
-# Canonical: auto-grid (+ shape filter + hybrid NMS)
+# Canonical: named preset + ROI auto-grid
 ./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py count \
   --image /srv/vythios/shared/comfy/input/YOUR.png \
-  --prompt "circular metal end" \
-  --auto-grid \
-  --sam3-confidence 0.15 \
-  --max-aspect 5.0 \
+  --preset rebar_ends \
   --run-id my_auto
 
-# Atajo 1x1
+# Brick
 ./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py count \
-  --image /srv/vythios/shared/comfy/input/YOUR.png \
-  --prompt "brick" \
-  --tile-grid 1x1 \
-  --sam3-confidence 0.15 \
-  --run-id my_1x1
+  --image /srv/vythios/shared/comfy/input/pavers_bricks.png \
+  --preset brick_faces \
+  --clahe 2.0 \
+  --run-id my_bricks
+
+# Bench harness (fill eval/manual_counts.csv first for MAE)
+./tools/synth_dataset/eval/run_count_bench.py --dry-run
 ```
 
-Tiling: overlap + NMS hybrid; **max grid 5×5**. Escalera: `1 → 2 → 3 → 5`.
+Tiling: ROI/density auto-grid + overlap + NMS hybrid; **max grid 5×5**.
 
-(Uses the ComfyUI venv for Pillow/numpy on the host CLI; no OpenFabrik venv.)
+See [`AUDIT_SAM3_COUNT.md`](AUDIT_SAM3_COUNT.md) for the full audit.
 
-**Depth-guided tiling** (DepthAnything → tiles por banda near/far) queda **diferido**: solo si, tras CLAHE/unsharp + `max_aspect` relajado, el rebar lejano sigue fallando de forma sistemática.
+**Depth-guided tiling** queda **diferido**: solo si, tras ROI tiling + presets, el rebar lejano sigue fallando de forma sistemática.
 
 Outputs under `/srv/vythios/shared/comfy/output/synth_runs/<run_id>/`:
 

@@ -12,9 +12,9 @@ Uses ComfyUI-SAM3-DGX-Spark (SAM3Grounding + SaveYOLOLabels / CountSAM3Detection
 Staging only under:
   /srv/vythios/shared/comfy/output/synth_runs/<run_id>/
 
-Canonical workflows live under:
-  /srv/vythios/shared/comfy/user/default/workflows/
-Sync with: tools/synth_dataset/sync_workflows.sh pull|push
+Canonical workflows (git): tools/synth_dataset/workflows/
+Comfy UI path is a symlink (single copy):
+  ./tools/synth_dataset/sync_workflows.sh link|status
 
 Does NOT merge into the source train split.
 """
@@ -81,14 +81,53 @@ def _preprocess_for_count(src: Path, run_dir: Path, clahe: float, unsharp: float
 BASE = os.environ.get("COMFY_URL", "http://127.0.0.1:8188")
 wf_smoke.BASE = BASE
 
-# Canonical workflows: Comfy UI panel (sync mirror with sync_workflows.sh).
+# Canonical workflows live in the repo; shared Comfy path should be symlinked.
+REPO_WORKFLOWS = HERE / "workflows"
 COMFY_WORKFLOWS = Path("/srv/vythios/shared/comfy/user/default/workflows")
-DEFAULT_WORKFLOW = COMFY_WORKFLOWS / "multiangle_qwen_edit_2511.json"
-DEFAULT_SAM3_WORKFLOW = COMFY_WORKFLOWS / "sam3_label.json"
+DEFAULT_WORKFLOW = REPO_WORKFLOWS / "multiangle_qwen_edit_2511.json"
+DEFAULT_SAM3_WORKFLOW = REPO_WORKFLOWS / "sam3_label.json"
 DEFAULT_COCO = HERE / "ontologies" / "construction_ppe.json"
 DEFAULT_OUT_ROOT = Path("/srv/vythios/shared/comfy/output/synth_runs")
 DEFAULT_INPUT_DIR = Path("/srv/vythios/shared/comfy/input")
 DEFAULT_ANGLES = "0,72,144,216,288"
+COUNT_PRESETS_PATH = HERE / "presets" / "count_presets.json"
+
+
+def load_count_presets() -> dict:
+    if not COUNT_PRESETS_PATH.is_file():
+        return {}
+    return json.loads(COUNT_PRESETS_PATH.read_text(encoding="utf-8"))
+
+
+def apply_count_preset(args: argparse.Namespace) -> None:
+    """Overlay preset defaults onto args when --preset is set (CLI flags win if already atypical)."""
+    name = getattr(args, "preset", None)
+    if not name:
+        return
+    presets = load_count_presets()
+    if name not in presets:
+        raise SystemExit(
+            f"unknown --preset {name!r}; choose from: {', '.join(sorted(presets))}"
+        )
+    p = presets[name]
+    # Always apply preset fields unless user passed explicit non-default via later logic;
+    # here we treat preset as the source of truth when selected.
+    args.prompt = p.get("prompt", args.prompt)
+    if getattr(args, "label", None) in (None, ""):
+        args.label = p.get("label", args.prompt)
+    args.sam3_confidence = float(p.get("confidence", args.sam3_confidence))
+    args.max_aspect = float(p.get("max_aspect", args.max_aspect))
+    args.min_extent = float(p.get("min_extent", args.min_extent))
+    args.clahe = float(p.get("clahe", args.clahe))
+    args.unsharp = float(p.get("unsharp", args.unsharp))
+    args.max_side = int(p.get("max_side", args.max_side))
+    args.nms_mode = str(p.get("nms_mode", args.nms_mode))
+    if p.get("auto_grid", True):
+        args.auto_grid = True
+    if not p.get("shape_filter", True):
+        args.no_shape_filter = True
+    log(f"preset={name}: prompt={args.prompt!r} thr={args.sam3_confidence} "
+        f"max_aspect={args.max_aspect} clahe={args.clahe} unsharp={args.unsharp}")
 
 
 def log(msg: str) -> None:
@@ -503,6 +542,7 @@ def cmd_masks(args: argparse.Namespace) -> int:
 
 def cmd_count(args: argparse.Namespace) -> int:
     """SAM3 open-vocab count — one masks+number PNG (optional tiling / multi-prompt)."""
+    apply_count_preset(args)
     images = [Path(p) for p in args.image]
     for p in images:
         if not p.is_file():
@@ -510,7 +550,7 @@ def cmd_count(args: argparse.Namespace) -> int:
 
     prompt = (args.prompt or "").strip()
     if not prompt:
-        raise SystemExit("--prompt is required (e.g. 'person' or 'circular metal end')")
+        raise SystemExit("--prompt or --preset is required (e.g. --preset rebar_ends)")
 
     extra = [
         p.strip()
@@ -604,19 +644,38 @@ def cmd_count(args: argparse.Namespace) -> int:
                 min_area=args.min_area,
                 max_area=args.max_area,
             )
-        results.append({
+        row = {
             "image": str(src),
             "image_preproc": str(src_use) if src_use != src else None,
             "clahe": float(args.clahe),
             "unsharp": float(args.unsharp),
             **meta,
-        })
-        log(f"  {meta.get('summary')} → {out_path} ({meta.get('total_s')}s)")
+        }
+        results.append(row)
+        count_json = {
+            "count": int(meta.get("n_masks") or meta.get("count") or 0),
+            "summary": meta.get("summary"),
+            "boxes": meta.get("boxes"),
+            "scores": meta.get("scores"),
+            "image": str(src),
+            "prompt": prompt,
+            "confidence": args.sam3_confidence,
+            "preset": getattr(args, "preset", None),
+            "grid_reason": meta.get("grid_reason"),
+            "n_raw_dets": meta.get("n_raw_dets"),
+            "n_nms_merged": meta.get("n_nms_merged"),
+            "n_shape_rejected": meta.get("n_shape_rejected"),
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+        }
+        cj_path = out_path.with_suffix(".json")
+        cj_path.write_text(json.dumps(count_json, indent=2) + "\n", encoding="utf-8")
+        log(f"  {meta.get('summary')} → {out_path} + {cj_path.name} ({meta.get('total_s')}s)")
 
     (run_dir / "run_meta.json").write_text(
         json.dumps(
             {
                 "mode": "count",
+                "preset": getattr(args, "preset", None),
                 "prompt": prompt,
                 "prompts": prompts,
                 "label": label,
@@ -740,9 +799,14 @@ def main() -> int:
         help="One or more images",
     )
     p_count.add_argument(
+        "--preset",
+        default=None,
+        help="Named preset from presets/count_presets.json (e.g. rebar_ends, brick_faces)",
+    )
+    p_count.add_argument(
         "--prompt",
-        required=True,
-        help="SAM3 text prompt for the object to count",
+        default="",
+        help="SAM3 text prompt (required unless --preset supplies it)",
     )
     p_count.add_argument(
         "--label",
@@ -797,7 +861,14 @@ def main() -> int:
     p_count.add_argument(
         "--auto-grid",
         action="store_true",
-        help="Probe 1x1 then pick tile grid (max 5x5) from median end size",
+        default=True,
+        help="Probe 1x1 then ROI-density tile grid (default ON; use --no-auto-grid)",
+    )
+    p_count.add_argument(
+        "--no-auto-grid",
+        action="store_false",
+        dest="auto_grid",
+        help="Disable auto-grid / ROI tiling",
     )
     p_count.add_argument(
         "--clahe",
@@ -819,8 +890,8 @@ def main() -> int:
     p_count.add_argument(
         "--max-aspect",
         type=float,
-        default=3.0,
-        help="Reject masks whose bbox long/short side ratio exceeds this (default 3.0)",
+        default=5.0,
+        help="Reject masks whose bbox long/short side ratio exceeds this (default 5.0)",
     )
     p_count.add_argument(
         "--min-extent",

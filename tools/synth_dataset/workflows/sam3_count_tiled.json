@@ -1,6 +1,6 @@
 {
-  "last_node_id": 8,
-  "last_link_id": 7,
+  "last_node_id": 9,
+  "last_link_id": 11,
   "nodes": [
     {
       "id": 1,
@@ -34,8 +34,8 @@
         {"name": "image", "type": "IMAGE", "links": [2], "slot_index": 0}
       ],
       "properties": {"Node name for S&R": "ImageCLAHE"},
-      "widgets_values": [2.0, 8],
-      "title": "CLAHE (clip=0 bypass)"
+      "widgets_values": [0.0, 8],
+      "title": "CLAHE (0=bypass; bricks try 2.0)"
     },
     {
       "id": 7,
@@ -52,8 +52,8 @@
         {"name": "image", "type": "IMAGE", "links": [3], "slot_index": 0}
       ],
       "properties": {"Node name for S&R": "ImageUnsharp"},
-      "widgets_values": [0.35, 1.5, 0],
-      "title": "Unsharp (amount=0 bypass)"
+      "widgets_values": [0.0, 1.5, 0],
+      "title": "Unsharp (0=bypass; soft DoF try 0.35)"
     },
     {
       "id": 2,
@@ -98,7 +98,7 @@
       "id": 4,
       "type": "SAM3TiledCount",
       "pos": [380, 80],
-      "size": [460, 520],
+      "size": [460, 560],
       "flags": {},
       "order": 5,
       "mode": 0,
@@ -107,12 +107,12 @@
         {"name": "image", "type": "IMAGE", "link": 4}
       ],
       "outputs": [
-        {"name": "count", "type": "INT", "links": null, "slot_index": 0},
-        {"name": "summary", "type": "STRING", "links": null, "slot_index": 1},
+        {"name": "count", "type": "INT", "links": [7], "slot_index": 0},
+        {"name": "summary", "type": "STRING", "links": [8], "slot_index": 1},
         {"name": "image", "type": "IMAGE", "links": [6], "slot_index": 2},
         {"name": "masks", "type": "MASK", "links": null, "slot_index": 3},
-        {"name": "boxes", "type": "STRING", "links": null, "slot_index": 4},
-        {"name": "scores", "type": "STRING", "links": null, "slot_index": 5}
+        {"name": "boxes", "type": "STRING", "links": [9], "slot_index": 4},
+        {"name": "scores", "type": "STRING", "links": [10], "slot_index": 5}
       ],
       "properties": {"Node name for S&R": "SAM3TiledCount"},
       "widgets_values": [
@@ -132,15 +132,16 @@
         0,
         0.0,
         0,
-        -1
+        -1,
+        0.0
       ],
-      "title": "SAM3 Tiled Count (canonical)"
+      "title": "SAM3 Tiled Count (ROI auto_grid)"
     },
     {
       "id": 5,
       "type": "SaveImage",
       "pos": [920, 80],
-      "size": [360, 350],
+      "size": [360, 280],
       "flags": {},
       "order": 6,
       "mode": 0,
@@ -150,21 +151,42 @@
       "outputs": [],
       "properties": {"Node name for S&R": "SaveImage"},
       "widgets_values": ["synth_runs/sam3_count_tiled/count"],
-      "title": "Count (masks + number)"
+      "title": "Count overlay PNG"
+    },
+    {
+      "id": 9,
+      "type": "SaveCountJSON",
+      "pos": [920, 400],
+      "size": [360, 220],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {"name": "count", "type": "INT", "link": 7},
+        {"name": "summary", "type": "STRING", "link": 8},
+        {"name": "boxes", "type": "STRING", "link": 9},
+        {"name": "scores", "type": "STRING", "link": 10}
+      ],
+      "outputs": [
+        {"name": "path", "type": "STRING", "links": null, "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "SaveCountJSON"},
+      "widgets_values": ["synth_runs/sam3_count_tiled/count", ""],
+      "title": "Count JSON"
     },
     {
       "id": 8,
       "type": "Note",
-      "pos": [380, 640],
-      "size": [560, 280],
+      "pos": [380, 700],
+      "size": [560, 260],
       "flags": {},
-      "order": 7,
+      "order": 8,
       "mode": 0,
       "inputs": [],
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "CANONICO para conteo (preferir este sobre sam3_count).\n\nPRESETS:\n• rebar_ends: prompt=circular metal end | thr 0.12-0.15 | max_aspect=5.0 | auto_grid ON\n• brick_faces: prompt=brick | thr 0.15 | max_aspect=3.0 | auto_grid ON\n• Prompt CORTO > frase larga (evita fragmentar textura).\n\nPREPROCESO: CLAHE (sol/overexpose) + Unsharp (DoF blando).\nBypass: clip_limit=0 y/o amount=0.\n\nTiling: auto_grid (max 5x5). Escalera manual 1→2→3→5.\nShape filter ON; NMS hybrid.\nDepth-guided tiling (DepthAnything → tiles near/far): DIFERIDO — solo si tras CLAHE/unsharp + max_aspect=5 el rebar lejano sigue fallando.\nSalida: output/synth_runs/sam3_count_tiled/"
+        "CANONICO conteo. Repo single-copy: tools/synth_dataset/workflows/ (shared is symlink).\n\nPRESETS (tools/synth_dataset/presets/count_presets.json):\n• rebar_ends: circular metal end | thr 0.15 | max_aspect 5 | preprocess OFF\n• brick_faces: brick | thr 0.15 | max_aspect 3 | CLAHE 2.0 if sun-blown\n• Prompt CORTO. Depth: NO en ruta principal.\n\nTiling: auto_grid ROI/density (idea SAM3Count). Preprocess bypass por defecto (0).\nSalida: overlay PNG + count.json under output/synth_runs/sam3_count_tiled/"
       ]
     }
   ],
@@ -174,12 +196,16 @@
     [3, 7, 0, 2, 0, "IMAGE"],
     [4, 2, 0, 4, 1, "IMAGE"],
     [5, 3, 0, 4, 0, "SAM3_MODEL_CONFIG"],
-    [6, 4, 2, 5, 0, "IMAGE"]
+    [6, 4, 2, 5, 0, "IMAGE"],
+    [7, 4, 0, 9, 0, "INT"],
+    [8, 4, 1, 9, 1, "STRING"],
+    [9, 4, 4, 9, 2, "STRING"],
+    [10, 4, 5, 9, 3, "STRING"]
   ],
   "groups": [],
   "config": {},
   "extra": {
-    "note": "Canonical SAM3 count: CLAHE + unsharp + tiled auto_grid. Bypass preprocess with clip_limit=0 / amount=0."
+    "note": "Canonical SAM3 count: preprocess OFF by default; ROI auto_grid; SaveCountJSON."
   },
   "version": 0.4
 }

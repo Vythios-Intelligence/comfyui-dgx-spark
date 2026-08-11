@@ -1,0 +1,110 @@
+{
+  "last_node_id": 6,
+  "last_link_id": 5,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "LoadImage",
+      "pos": [0, 0],
+      "size": [320, 310],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0},
+        {"name": "MASK", "type": "MASK", "links": null, "slot_index": 1}
+      ],
+      "properties": {"Node name for S&R": "LoadImage"},
+      "widgets_values": ["example.png", "image"],
+      "title": "Input image"
+    },
+    {
+      "id": 2,
+      "type": "CheckpointLoaderSimple",
+      "pos": [0, 360],
+      "size": [320, 100],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "MODEL", "type": "MODEL", "links": [2], "slot_index": 0},
+        {"name": "CLIP", "type": "CLIP", "links": [3], "slot_index": 1},
+        {"name": "VAE", "type": "VAE", "links": null, "slot_index": 2}
+      ],
+      "properties": {"Node name for S&R": "CheckpointLoaderSimple"},
+      "widgets_values": ["sam3.1_multiplex_fp16.safetensors"],
+      "title": "Load SAM3.1 multiplex (native)"
+    },
+    {
+      "id": 3,
+      "type": "CLIPTextEncode",
+      "pos": [360, 360],
+      "size": [360, 120],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 3}
+      ],
+      "outputs": [
+        {"name": "CONDITIONING", "type": "CONDITIONING", "links": [4], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": ["circular metal end:99"],
+      "title": "Prompt (short; :N caps instances)"
+    },
+    {
+      "id": 4,
+      "type": "SAM3_Detect",
+      "pos": [360, 0],
+      "size": [360, 280],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 2},
+        {"name": "image", "type": "IMAGE", "link": 1},
+        {"name": "conditioning", "type": "CONDITIONING", "link": 4},
+        {"name": "bboxes", "type": "BOUNDING_BOX", "link": null},
+        {"name": "positive_coords", "type": "STRING", "link": null},
+        {"name": "negative_coords", "type": "STRING", "link": null}
+      ],
+      "outputs": [
+        {"name": "masks", "type": "MASK", "links": null, "slot_index": 0},
+        {"name": "bboxes", "type": "BOUNDING_BOX", "links": null, "slot_index": 1}
+      ],
+      "properties": {"Node name for S&R": "SAM3_Detect"},
+      "widgets_values": [0.15, 2, true, ""],
+      "title": "SAM3_Detect (experimental A/B)"
+    },
+    {
+      "id": 5,
+      "type": "Note",
+      "pos": [760, 0],
+      "size": [420, 260],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "EXPERIMENTAL — NOT the production count path.\n\nCompares native Comfy SAM3.1 (sam3.1_multiplex_fp16 + SAM3_Detect) vs DGX-Spark SAM3Grounding.\n\n• individual_masks=true for instance separation\n• Prompt style: short noun + :N (e.g. circular metal end:99)\n• Count = number of bboxes/masks (inspect in UI)\n• Do not replace sam3_count_tiled until bench wins on MAE/stability.\n\nRequires checkpoint under models/checkpoints/ (asset profile sam3-segmentation)."
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 4, 1, "IMAGE"],
+    [2, 2, 0, 4, 0, "MODEL"],
+    [3, 2, 1, 3, 0, "CLIP"],
+    [4, 3, 0, 4, 2, "CONDITIONING"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "note": "Experimental native SAM3.1 count A/B. Production remains sam3_count_tiled + DGX-Spark."
+  },
+  "version": 0.4
+}
