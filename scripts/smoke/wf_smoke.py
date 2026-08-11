@@ -344,36 +344,41 @@ def ui_to_api(wf, object_info):
             print(f"defaulted {node['class_type']}.{name} = {str(val)[:40]!r}")
     return prompt
 
-if os.path.exists(TARGET):
-    path = TARGET
-else:
-    cands = glob.glob(f"{TPL_DIR}/{TARGET}.json")
-    if not cands:
-        names = sorted(os.path.basename(p)[:-5] for p in glob.glob(f"{TPL_DIR}/*.json"))
-        print("not found; matches:", [x for x in names if TARGET.lower() in x.lower()][:20]); sys.exit(2)
-    path = cands[0]
-wf = json.load(open(path))
-prompt = ui_to_api(wf, api("/object_info")) if "nodes" in wf else wf
+def main():
+    if os.path.exists(TARGET):
+        path = TARGET
+    else:
+        cands = glob.glob(f"{TPL_DIR}/{TARGET}.json")
+        if not cands:
+            names = sorted(os.path.basename(p)[:-5] for p in glob.glob(f"{TPL_DIR}/*.json"))
+            print("not found; matches:", [x for x in names if TARGET.lower() in x.lower()][:20]); sys.exit(2)
+        path = cands[0]
+    wf = json.load(open(path))
+    prompt = ui_to_api(wf, api("/object_info")) if "nodes" in wf else wf
 
-cid = f"smoke-{uuid.uuid4().hex[:8]}"
-resp = api("/prompt", {"prompt": prompt, "client_id": cid})
-if "prompt_id" not in resp:
-    print("QUEUE REJECTED:", json.dumps(resp)[:2000]); sys.exit(1)
-pid = resp["prompt_id"]
-print("queued", os.path.basename(path), "prompt_id", pid)
+    cid = f"smoke-{uuid.uuid4().hex[:8]}"
+    resp = api("/prompt", {"prompt": prompt, "client_id": cid})
+    if "prompt_id" not in resp:
+        print("QUEUE REJECTED:", json.dumps(resp)[:2000]); sys.exit(1)
+    pid = resp["prompt_id"]
+    print("queued", os.path.basename(path), "prompt_id", pid)
 
-t0 = time.time()
-while time.time() - t0 < TIMEOUT:
-    time.sleep(5)
-    hist = api(f"/history/{pid}")
-    if pid in hist:
-        st = hist[pid].get("status", {})
-        if st.get("completed"):
-            outs = [o.get("filename") for node in hist[pid].get("outputs", {}).values()
-                    for v in node.values() if isinstance(v, list)
-                    for o in v if isinstance(o, dict) and o.get("filename")]
-            print(f"COMPLETED in {time.time()-t0:.0f}s, outputs:", outs); sys.exit(0)
-        if st.get("status_str") == "error":
-            msgs = [m for m in st.get("messages", []) if m[0] == "execution_error"]
-            print("FAILED:", json.dumps(msgs, indent=1)[:2000]); sys.exit(1)
-print("TIMEOUT after", TIMEOUT, "s"); sys.exit(1)
+    t0 = time.time()
+    while time.time() - t0 < TIMEOUT:
+        time.sleep(5)
+        hist = api(f"/history/{pid}")
+        if pid in hist:
+            st = hist[pid].get("status", {})
+            if st.get("completed"):
+                outs = [o.get("filename") for node in hist[pid].get("outputs", {}).values()
+                        for v in node.values() if isinstance(v, list)
+                        for o in v if isinstance(o, dict) and o.get("filename")]
+                print(f"COMPLETED in {time.time()-t0:.0f}s, outputs:", outs); sys.exit(0)
+            if st.get("status_str") == "error":
+                msgs = [m for m in st.get("messages", []) if m[0] == "execution_error"]
+                print("FAILED:", json.dumps(msgs, indent=1)[:2000]); sys.exit(1)
+    print("TIMEOUT after", TIMEOUT, "s"); sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

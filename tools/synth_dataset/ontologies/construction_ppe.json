@@ -1,0 +1,12 @@
+{
+  "info": {
+    "description": "Construction PPE ontology for synth_dataset smoke (staging only)"
+  },
+  "categories": [
+    {"id": 1, "name": "helmet", "supercategory": "ppe"},
+    {"id": 2, "name": "no-helmet", "supercategory": "ppe"},
+    {"id": 3, "name": "vest", "supercategory": "ppe"},
+    {"id": 4, "name": "no-vest", "supercategory": "ppe"},
+    {"id": 5, "name": "person", "supercategory": "ppe"}
+  ]
+}

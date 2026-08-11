@@ -1,0 +1,6 @@
+layout {
+    pane {
+        command "bash"
+        args "-lc" "cd /srv/vythios/shared/projects/gomez/comfyui-dgx-spark && ./venv/bin/python3 scripts/smoke/multiangle_bench.py; echo; echo '==== BENCH FINISHED (exit '$?') ===='; exec bash"
+    }
+}

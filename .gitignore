@@ -10,8 +10,20 @@ custom_nodes/*
 !custom_nodes/websocket_image_save.py
 !custom_nodes/example_node.py.example
 !custom_nodes/ComfyUI-DGX-Spark-Templates/
+!custom_nodes/ComfyUI-SynthYOLO/
 
 tmp/
 TODO.txt
 __pycache__/
 *.whl
+*.pyc
+
+# Smoke / bench artifacts (keep scripts; ignore outputs)
+scripts/smoke/*.log
+scripts/smoke/*_report.json
+
+# Large model weights (kept on disk / shared volume; not in git)
+tools/synth_dataset/weights/*.pt
+tools/synth_dataset/weights/*.safetensors
+tools/synth_dataset/weights/*.bin
+!tools/synth_dataset/weights/README.md
