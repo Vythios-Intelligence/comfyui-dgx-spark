@@ -10,7 +10,7 @@ tools/synth_dataset/
   sam3_annotate_comfy.py      # ComfyUI-SAM3-DGX-Spark → YOLO / masks / count
   sync_workflows.sh           # link|status (single-copy symlinks) + pull/push escapes
   presets/count_presets.json  # rebar_ends / brick_faces / …
-  eval/                       # manual_counts.csv + run_count_bench.py
+  eval/                       # inventory QA (bench stability/overlays; no hand-count GT)
   AUDIT_SAM3_COUNT.md         # technical audit + change log
   ontologies/construction_ppe.json
   lib/
@@ -94,9 +94,11 @@ Evitar prompts largos tipo `concrete paving brick` (fragmentan textura → sobre
   --clahe 2.0 \
   --run-id my_bricks
 
-# Bench harness (fill eval/manual_counts.csv first for MAE)
+# Bench (stability + latency + overlays — no hand-counting)
 ./tools/synth_dataset/eval/run_count_bench.py --dry-run
 ```
+
+Validación orientada a inventario: ver [`eval/README.md`](eval/README.md).
 
 Tiling: ROI/density auto-grid + overlap + NMS hybrid; **max grid 5×5**.
 

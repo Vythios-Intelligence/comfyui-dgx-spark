@@ -102,22 +102,25 @@ No entra en SAM3 en el grafo de conteo. Se mantiene **diferido**. No aporta cond
 - No meter depth en producción.
 - No migrar el canónico a SAM3.1 nativo (solo experimental).
 
+## Criterio de éxito (inventario)
+
+El sistema debe **sustituir el conteo manual**, no pedirlo. Validación = overlay creíble + conteo estable + latencia usable. No hay paso de “contar a mano para rellenar GT”.
+
 ## Pruebas
 
 - Unit: `choose_roi_tiling` / `centroid_dedup_keep` (venv) OK.
-- Smoke CLI (2026-08-11): `rebar_smoke_plan.png` + `--preset rebar_ends` → ROI 2×2 (`roi=35,380,1216,836`), **count=36** en 12s → `output/synth_runs/post_roi_rebar_smoke_plan/`. Comparación proxy vs run previo full-canvas 2×2 (`smoke_rebar_asp5`, n=48): el ROI reduce tiles al banda de extremos; **sin GT no se afirma cuál es más correcto** — rellenar `manual_counts.csv`.
-- UI: reiniciar Comfy (o reload custom nodes) para cargar `SaveCountJSON` y el ROI en `SAM3TiledCount`.
-- Bench end-to-end: requiere ComfyUI arriba + rellenar `eval/manual_counts.csv`.
+- Smoke CLI (2026-08-11): `rebar_smoke_plan.png` + `--preset rebar_ends` → ROI 2×2 (`roi=35,380,1216,836`), **count=36** en 12s → `output/synth_runs/post_roi_rebar_smoke_plan/`. Vs run previo full-canvas 2×2 (`smoke_rebar_asp5`, n=48): divergencia → decidir por **inspección del overlay**, no contando el stack a mano.
+- UI: reiniciar Comfy para `SaveCountJSON` + ROI en `SAM3TiledCount`.
+- Bench: `eval/run_count_bench.py` (estabilidad × repeats, latencia, diagnósticos). Ver `eval/README.md`.
 
 ```bash
 ./tools/synth_dataset/eval/run_count_bench.py
-# o dry-run:
 ./tools/synth_dataset/eval/run_count_bench.py --dry-run
 ```
 
 ## Próximos experimentos
 
-1. Rellenar conteos manuales y correr `run_count_bench.py`.
-2. Comparar B (ROI) vs archive baseline overlays.
-3. A/B nativo `sam3_count_native_experimental` solo si VRAM/checkpoint disponibles.
-4. Reabrir depth **solo** si rebar lejano sigue fallando tras ROI.
+1. Correr bench y revisar overlays (estabilidad `pred_span`, fantasmas, huecos).
+2. Ajustar thr / max_aspect / ROI solo si el overlay falla de forma sistemática.
+3. A/B nativo `sam3_count_native_experimental` si aporta overlays más limpios.
+4. Reabrir depth **solo** si el rebar lejano sigue fallando tras ROI.
