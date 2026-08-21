@@ -24,9 +24,14 @@ Whitelisted names:
 
 | File | Role |
 |------|------|
-| `sam3_count_tiled.json` | Canonical inventory count (ROI `SAM3TiledCount`) |
-| `sam3_count.json` | 1×1 shortcut |
+| `sam3_count_tiled.json` | **Canonical** inventory count (UI diaria; `SAM3TiledCountByObject`; 1 line=1 object; `|=` synonyms) |
+| `sam3_count_twostage.json` | Path B experimental (`SAM3TwoStageCount` / `rebar_pile_roi`) |
+| `sam3_count.json` | **Debug only** 1×1 — no inventario; prefer tiled `auto_grid` OFF + grid 1×1 |
+| `sam3_count_native_experimental.json` | Discarded A/B (native SAM3.1; lost to DGX tiled 2026-08-11) |
 | `sam3_label.json` | SAM3 → YOLO |
 | `multiangle_qwen_edit_2511.json` | Multiangle synth |
 
-Also here (optional): `sam3_count_native_experimental.json`, `archive/`.
+Arquitectura: **2 workflows de conteo** (tiled + twostage). CLI = batch/presets/eval, no runtime diario.  
+`archive/` = historical only (old prompts/thresholds).
+
+A/B harness: `../eval/ab_native_sam3.py`.

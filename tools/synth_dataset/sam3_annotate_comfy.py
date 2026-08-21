@@ -27,6 +27,7 @@ from lib.synonyms import ROOT_IGNORE, sam3_classes_for  # noqa: E402
 COMFY_WORKFLOWS = Path("/srv/vythios/shared/comfy/user/default/workflows")
 DEFAULT_SAM3_WORKFLOW = COMFY_WORKFLOWS / "sam3_label.json"
 DEFAULT_COUNT_TILED_WORKFLOW = COMFY_WORKFLOWS / "sam3_count_tiled.json"
+DEFAULT_COUNT_TWOSTAGE_WORKFLOW = COMFY_WORKFLOWS / "sam3_count_twostage.json"
 DEFAULT_COUNT_WORKFLOW = COMFY_WORKFLOWS / "sam3_count.json"
 
 _OVERLAY_COLORS = [
@@ -526,9 +527,11 @@ def run_count_tiled_multiprompt(
     unsharp: float = 0.0,
     workflow: Path | None = None,
 ) -> dict:
-    """Count via shared Comfy workflow ``sam3_count_tiled`` (SAM3TiledCount node).
+    """Count via shared Comfy workflow ``sam3_count_tiled`` (ByObject or legacy).
 
     Runtime source of truth is ``/srv/vythios/shared/comfy/user/default/workflows/``.
+    Prefers ``SAM3TiledCountByObject`` (one object per line; ``|`` synonyms).
+    Falls back to ``SAM3TiledCount`` if the node is not loaded yet.
     Preprocess (CLAHE/unsharp) is applied inside the workflow nodes — not on the host.
     """
     image_path = Path(image_path)
@@ -570,7 +573,9 @@ def run_count_tiled_multiprompt(
     prompt = ui_to_api(wf, object_info)
 
     load_id = _find_first(prompt, "LoadImage")
-    tiled_id = _find_first(prompt, "SAM3TiledCount")
+    tiled_id = _find_first(prompt, "SAM3TiledCountByObject") or _find_first(
+        prompt, "SAM3TiledCount"
+    )
     save_id = _find_first(prompt, "SaveImage")
     json_id = _find_first(prompt, "SaveCountJSON")
     clahe_id = _find_first(prompt, "ImageCLAHE")
@@ -579,9 +584,13 @@ def run_count_tiled_multiprompt(
     load_sam_id = _find_first(prompt, "LoadSAM3Model")
     if not load_id or not tiled_id or not save_id:
         raise RuntimeError(
-            f"shared workflow {wf_path.name} missing LoadImage/SAM3TiledCount/SaveImage "
+            f"shared workflow {wf_path.name} missing "
+            "LoadImage/SAM3TiledCountByObject|SAM3TiledCount/SaveImage "
             f"(have={[n.get('class_type') for n in prompt.values()]})"
         )
+
+    tiled_class = prompt[tiled_id].get("class_type")
+    by_object = tiled_class == "SAM3TiledCountByObject"
 
     tmp_rel = f"synth_runs/_count_tiled_tmp_{uuid.uuid4().hex[:8]}"
     tmp_dir = comfy_output / tmp_rel
@@ -601,11 +610,12 @@ def run_count_tiled_multiprompt(
         prompt[load_sam_id]["inputs"]["compile"] = False
 
     # Only patch keys accepted by the live node schema (ui_to_api already filtered).
+    # ByObject: one object per line (prompts list); synonyms already use '|' inside a line.
+    # Legacy SAM3TiledCount: newlines/commas = merged phrases (combined count).
     tin = prompt[tiled_id]["inputs"]
     patch = {
         "text_prompts": "\n".join(prompts),
         "confidence_threshold": float(confidence),
-        "label": label,
         "auto_grid": bool(auto_grid),
         "grid_x": int(grid_x),
         "grid_y": int(grid_y),
@@ -622,6 +632,8 @@ def run_count_tiled_multiprompt(
         "max_detections": -1,
         "centroid_dedup_px": float(centroid_dedup_px),
     }
+    if not by_object:
+        patch["label"] = label
     for key, val in patch.items():
         if key in tin:
             tin[key] = val
@@ -632,9 +644,9 @@ def run_count_tiled_multiprompt(
         if "filename_prefix" in jin:
             jin["filename_prefix"] = f"{tmp_rel}/count"
     print(
-        f"  shared workflow {wf_path.name} → SAM3TiledCount "
+        f"  shared workflow {wf_path.name} → {tiled_class} "
         f"auto_grid={auto_grid} thr={confidence} clahe={clahe} unsharp={unsharp} "
-        f"centroid_dedup_px={centroid_dedup_px} "
+        f"objects={len(prompts)} centroid_dedup_px={centroid_dedup_px} "
         f"(centroid_dedup wired={'centroid_dedup_px' in tin})",
         flush=True,
     )
@@ -662,7 +674,9 @@ def run_count_tiled_multiprompt(
             hits = sorted(tmp_dir.glob("count*.png"))
             overlay_src = hits[0] if hits else None
         if overlay_src is None or not overlay_src.is_file():
-            raise RuntimeError("SAM3TiledCount workflow produced no SaveImage output")
+            raise RuntimeError(
+                f"{tiled_class} workflow produced no SaveImage output"
+            )
 
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -672,12 +686,12 @@ def run_count_tiled_multiprompt(
         summary = None
         boxes_json = "[]"
         scores_json = "[]"
+        counts_payload = None
         ui_text = ""
         tiled_out = hist_out.get(str(tiled_id)) or hist_out.get(tiled_id) or {}
         if tiled_out.get("text"):
             ui_text = str(tiled_out["text"][0])
-        # Some Comfy builds expose INT count on OUTPUT_NODE ui
-        for key in ("count", "INT", "int"):
+        for key in ("count", "total", "INT", "int"):
             vals = tiled_out.get(key) or []
             if vals and count_n is None:
                 try:
@@ -688,6 +702,17 @@ def run_count_tiled_multiprompt(
             boxes_json = str(tiled_out["boxes"][0])
         if tiled_out.get("scores"):
             scores_json = str(tiled_out["scores"][0])
+        # ByObject may expose counts STRING on the node ui
+        for key in ("counts", "STRING"):
+            vals = tiled_out.get(key) or []
+            if vals and counts_payload is None:
+                try:
+                    parsed = json.loads(str(vals[0]))
+                    if isinstance(parsed, dict) and "objects" in parsed:
+                        counts_payload = parsed
+                        break
+                except (TypeError, ValueError):
+                    pass
 
         if not ui_text:
             for node_out in hist_out.values():
@@ -697,10 +722,10 @@ def run_count_tiled_multiprompt(
                     break
 
         if ui_text:
-            # e.g. "circular metal end: 118  (raw=... reason=...)"
+            # e.g. "circular metal end: 118  (raw=...)" or "a: 12 | b: 5  (objects=...)"
             head = ui_text.split("  (", 1)[0].strip()
             summary = head
-            if count_n is None:
+            if count_n is None and "|" not in head:
                 try:
                     count_n = int(head.rsplit(":", 1)[-1].strip())
                 except ValueError:
@@ -717,8 +742,15 @@ def run_count_tiled_multiprompt(
                     payload = json.loads(dest_json.read_text(encoding="utf-8"))
                     if count_n is None and "count" in payload:
                         count_n = int(payload["count"])
+                    if count_n is None and "total" in payload:
+                        count_n = int(payload["total"])
                     if not summary and payload.get("summary"):
                         summary = str(payload["summary"])
+                    if counts_payload is None and isinstance(payload.get("objects"), list):
+                        counts_payload = {
+                            "total": payload.get("total", payload.get("count")),
+                            "objects": payload["objects"],
+                        }
                 except (OSError, ValueError, TypeError, KeyError):
                     pass
                 count_json_path = dest_json
@@ -727,9 +759,17 @@ def run_count_tiled_multiprompt(
             count_n = 0
             summary = summary or f"{label}: 0"
 
+        per_object = None
+        if counts_payload and isinstance(counts_payload.get("objects"), list):
+            per_object = counts_payload["objects"]
+
         return {
             "n_masks": int(count_n),
+            "count": int(count_n),
+            "total": int(count_n),
             "summary": summary or f"{label}: {count_n}",
+            "per_object": per_object,
+            "objects": per_object,
             "overlay": str(out_path),
             "count_json": str(count_json_path) if count_json_path else None,
             "prompt": prompts[0],
@@ -754,13 +794,252 @@ def run_count_tiled_multiprompt(
             "nms_mode": nms_mode,
             "auto_grid": auto_grid,
             "centroid_dedup_px": float(centroid_dedup_px),
-            "grid_reason": ui_text or "via_shared_sam3_count_tiled",
+            "grid_reason": ui_text or f"via_shared_{tiled_class}",
             "median_end_px": None,
             "clahe": float(clahe),
             "unsharp": float(unsharp),
             "workflow": str(wf_path),
             "boxes": boxes_json,
             "scores": scores_json,
+            "total_s": res.get("total_s"),
+        }
+    finally:
+        if tmp_dir.is_dir():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def run_count_two_stage(
+    image_path: Path,
+    *,
+    prompts: list[str],
+    confidence: float,
+    out_path: Path,
+    comfy_input: Path,
+    comfy_output: Path,
+    run_prompt,
+    ui_to_api,
+    object_info: dict,
+    label: str | None = None,
+    roi_prompt: str | None = None,
+    roi_confidence: float = 0.15,
+    roi_pad_frac: float = 0.12,
+    min_score: float = 0.0,
+    max_side: int = 2048,
+    checkpoint: str = "sam3.safetensors",
+    tile_grid: str = "4x4",
+    tile_overlap: float = 0.3,
+    nms_iou: float | None = None,
+    nms_mode: str = "hybrid",
+    timeout: int = 900,
+    shape_filter: bool = True,
+    max_aspect: float = 5.0,
+    min_extent: float = 0.25,
+    min_area: int = 0,
+    max_area: int = 0,
+    auto_grid: bool = False,
+    centroid_dedup_px: float = 8.0,
+    workflow: Path | None = None,
+) -> dict:
+    """Count via shared ``sam3_count_twostage`` (ROI crop → SAM3TiledCount)."""
+    image_path = Path(image_path)
+    if not image_path.is_file():
+        raise FileNotFoundError(image_path)
+    prompts = [p.strip() for p in prompts if p and p.strip()]
+    if not prompts:
+        raise ValueError("prompts must be non-empty")
+    roi_prompt = (roi_prompt or "").strip() or prompts[0]
+
+    wf_path = Path(workflow) if workflow else DEFAULT_COUNT_TWOSTAGE_WORKFLOW
+    if not wf_path.is_file():
+        raise FileNotFoundError(
+            f"shared two-stage workflow missing: {wf_path}\n"
+            "Runtime SoT: /srv/vythios/shared/comfy/user/default/workflows/\n"
+            "Check with: ./tools/synth_dataset/sync_workflows.sh status"
+        )
+
+    comfy_input = Path(comfy_input)
+    comfy_output = Path(comfy_output)
+    comfy_input.mkdir(parents=True, exist_ok=True)
+
+    in_name = image_path.name
+    in_dest = comfy_input / in_name
+    if not in_dest.is_file() or in_dest.stat().st_size != image_path.stat().st_size:
+        shutil.copy2(image_path, in_dest)
+
+    label = (label or prompts[0] or "objects").strip()
+    try:
+        gx_s, gy_s = str(tile_grid).lower().split("x", 1)
+        grid_x, grid_y = max(1, int(gx_s)), max(1, int(gy_s))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"invalid --tile-grid {tile_grid!r}") from exc
+
+    drop = {"Note", "MarkdownNote"}
+    if "SaveCountJSON" not in object_info:
+        drop.add("SaveCountJSON")
+    if "SAM3TwoStageCount" not in object_info:
+        raise RuntimeError(
+            "ComfyUI missing SAM3TwoStageCount — reload ComfyUI-SynthYOLO "
+            "(manager reboot / compose recreate)"
+        )
+
+    wf = _strip_ui_nodes(json.loads(wf_path.read_text(encoding="utf-8")), drop)
+    prompt = ui_to_api(wf, object_info)
+
+    load_id = _find_first(prompt, "LoadImage")
+    two_id = _find_first(prompt, "SAM3TwoStageCount")
+    load_sam_id = _find_first(prompt, "LoadSAM3Model")
+    json_id = _find_first(prompt, "SaveCountJSON")
+    save_ids = [
+        nid for nid, n in prompt.items() if n.get("class_type") == "SaveImage"
+    ]
+    if not load_id or not two_id or not save_ids:
+        raise RuntimeError(
+            f"shared workflow {wf_path.name} missing LoadImage/SAM3TwoStageCount/SaveImage "
+            f"(have={[n.get('class_type') for n in prompt.values()]})"
+        )
+
+    tmp_rel = f"synth_runs/_count_twostage_tmp_{uuid.uuid4().hex[:8]}"
+    tmp_dir = comfy_output / tmp_rel
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    prompt[load_id]["inputs"]["image"] = in_name
+    if load_sam_id:
+        prompt[load_sam_id]["inputs"]["checkpoint"] = checkpoint
+        prompt[load_sam_id]["inputs"]["precision"] = "auto"
+        prompt[load_sam_id]["inputs"]["compile"] = False
+
+    tin = prompt[two_id]["inputs"]
+    patch = {
+        "roi_prompt": str(roi_prompt),
+        "text_prompts": "\n".join(prompts),
+        "confidence_threshold": float(confidence),
+        "label": label,
+        "roi_confidence": float(roi_confidence),
+        "roi_pad_frac": float(roi_pad_frac),
+        "roi_fallback_full": True,
+        "auto_grid": bool(auto_grid),
+        "grid_x": int(grid_x),
+        "grid_y": int(grid_y),
+        "tile_overlap": float(tile_overlap),
+        "nms_iou": 0.0 if nms_iou is None else float(nms_iou),
+        "nms_mode": str(nms_mode),
+        "shape_filter": bool(shape_filter),
+        "max_aspect": float(max_aspect),
+        "min_extent": float(min_extent),
+        "min_area": int(min_area),
+        "max_area": int(max_area),
+        "min_score": float(min_score),
+        "max_side": int(max_side),
+        "max_detections": -1,
+        "centroid_dedup_px": float(centroid_dedup_px),
+    }
+    for key, val in patch.items():
+        if key in tin:
+            tin[key] = val
+
+    # First SaveImage = crop count overlay; second = ROI preview (workflow order).
+    prompt[save_ids[0]]["inputs"]["filename_prefix"] = f"{tmp_rel}/count"
+    if len(save_ids) > 1:
+        prompt[save_ids[1]]["inputs"]["filename_prefix"] = f"{tmp_rel}/roi"
+    if json_id and "filename_prefix" in prompt[json_id]["inputs"]:
+        prompt[json_id]["inputs"]["filename_prefix"] = f"{tmp_rel}/count"
+
+    print(
+        f"  shared workflow {wf_path.name} → SAM3TwoStageCount "
+        f"roi_prompt={roi_prompt!r} grid={grid_x}x{grid_y} max_side={max_side}",
+        flush=True,
+    )
+
+    try:
+        res = run_prompt(prompt, timeout=timeout)
+        hist_out = (res.get("history") or {}).get("outputs") or {}
+
+        overlay_src = None
+        roi_src = None
+        for node_out in hist_out.values():
+            for img in node_out.get("images") or []:
+                sub = img.get("subfolder") or ""
+                p = (
+                    comfy_output / sub / img["filename"]
+                    if sub
+                    else comfy_output / img["filename"]
+                )
+                if not p.is_file():
+                    continue
+                name = img["filename"]
+                if "roi" in name.lower() and roi_src is None:
+                    roi_src = p
+                elif overlay_src is None:
+                    overlay_src = p
+        if overlay_src is None:
+            hits = sorted(tmp_dir.glob("count*.png"))
+            overlay_src = hits[0] if hits else None
+        if overlay_src is None or not overlay_src.is_file():
+            raise RuntimeError("two-stage workflow produced no count SaveImage")
+
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(overlay_src, out_path)
+        roi_path = None
+        if roi_src and roi_src.is_file():
+            roi_path = out_path.parent / "roi_preview.png"
+            shutil.copy2(roi_src, roi_path)
+        elif sorted(tmp_dir.glob("roi*.png")):
+            roi_path = out_path.parent / "roi_preview.png"
+            shutil.copy2(sorted(tmp_dir.glob("roi*.png"))[0], roi_path)
+
+        count_n = None
+        summary = None
+        ui_text = ""
+        two_out = hist_out.get(str(two_id)) or hist_out.get(two_id) or {}
+        if two_out.get("text"):
+            ui_text = str(two_out["text"][0])
+        if ui_text:
+            # "label: N  [roi=...]"
+            head = ui_text.split("  [", 1)[0].split("  (", 1)[0].strip()
+            summary = ui_text
+            try:
+                count_n = int(head.rsplit(":", 1)[-1].strip())
+            except ValueError:
+                pass
+
+        if json_id:
+            hits = sorted(tmp_dir.glob("count*.json"))
+            if hits:
+                dest_json = out_path.parent / "count.json"
+                shutil.copy2(hits[0], dest_json)
+                try:
+                    payload = json.loads(dest_json.read_text(encoding="utf-8"))
+                    if count_n is None and "count" in payload:
+                        count_n = int(payload["count"])
+                    if not summary and payload.get("summary"):
+                        summary = str(payload["summary"])
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+
+        if count_n is None:
+            count_n = 0
+            summary = summary or f"{label}: 0"
+
+        return {
+            "n_masks": int(count_n),
+            "summary": summary or f"{label}: {count_n}",
+            "overlay": str(out_path),
+            "roi_preview": str(roi_path) if roi_path else None,
+            "prompt": prompts[0],
+            "prompts": prompts,
+            "roi_prompt": roi_prompt,
+            "label": label,
+            "confidence": confidence,
+            "max_side": max_side,
+            "checkpoint": checkpoint,
+            "tile_grid": f"{grid_x}x{grid_y}",
+            "tile_overlap": tile_overlap,
+            "auto_grid": auto_grid,
+            "centroid_dedup_px": float(centroid_dedup_px),
+            "grid_reason": ui_text or "via_shared_sam3_count_twostage",
+            "two_stage": True,
+            "workflow": str(wf_path),
             "total_s": res.get("total_s"),
         }
     finally:

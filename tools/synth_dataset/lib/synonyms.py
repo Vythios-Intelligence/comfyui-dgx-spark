@@ -11,10 +11,17 @@ from __future__ import annotations
 ROOT_IGNORE = {"construction-safety"}
 
 SAFE_ONTOLOGY_TO_SAM3: dict[str, str] = {
+    # PPE
     "helmet": "hard hat",
     "no-helmet": "bare head",
     "vest": "safety vest",
     "person": "person",
+    # Construction rebar (first inventory object). Empirically SAM3 needs
+    # "circular metal end" — "rebar" / "rebar end" often return 0 dets.
+    "rebar": "circular metal end",
+    "steel bar": "circular metal end",
+    "rebar end": "circular metal end",
+    "rebar_end": "circular metal end",
 }
 
 SAM3_TO_ONTOLOGY: dict[str, str] = {v: k for k, v in SAFE_ONTOLOGY_TO_SAM3.items()}

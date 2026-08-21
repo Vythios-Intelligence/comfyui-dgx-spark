@@ -26,6 +26,8 @@ services:
       - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/cache/pip:/workspace/pip_cache
       - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/cache/huggingface:/workspace/cache/huggingface
       - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/cache/ultralytics:/workspace/cache/ultralytics
+      # Shared Roboflow COCO contract (importable by ComfyUI-SynthCOCO)
+      - /srv/vythios/shared/projects/gomez/synth_annotations:/workspace/synth_annotations:ro
     deploy:
       resources:
         reservations:

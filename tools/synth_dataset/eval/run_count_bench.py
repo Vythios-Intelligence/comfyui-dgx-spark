@@ -44,9 +44,11 @@ def load_optional_references() -> dict[str, float]:
     return out
 
 
+# Variant names: A_* = production tiled paths. Do not use B_* here — Path B is
+# the experimental two-stage preset rebar_pile_roi (sam3_count_twostage).
 VARIANTS = [
     {
-        "name": "B_rebar_roi_auto",
+        "name": "A_rebar_roi_auto",
         "images": ["rebar_smoke_plan.png", "rebar_two_bundles.png", "rebar_stack_clean.png"],
         "args": ["--preset", "rebar_ends", "--auto-grid"],
     },
@@ -62,7 +64,7 @@ VARIANTS = [
         ],
     },
     {
-        "name": "B_brick_roi_auto",
+        "name": "A_brick_roi_auto",
         "images": ["pavers_bricks.png"],
         "args": ["--preset", "brick_faces", "--auto-grid"],
     },

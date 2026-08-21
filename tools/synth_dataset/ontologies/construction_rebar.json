@@ -1,0 +1,17 @@
+{
+  "info": {
+    "description": "Construction rebar ontology (canonical + aliases)",
+    "version": "0.1"
+  },
+  "licenses": [],
+  "categories": [
+    {
+      "id": 1,
+      "name": "rebar",
+      "supercategory": "construction",
+      "aliases": ["steel bar", "rebar end", "circular metal end", "rebar_end"]
+    }
+  ],
+  "images": [],
+  "annotations": []
+}

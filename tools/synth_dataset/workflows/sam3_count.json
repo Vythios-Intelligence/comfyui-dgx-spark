@@ -5,43 +5,95 @@
     {
       "id": 1,
       "type": "LoadImage",
-      "pos": [0, 0],
-      "size": [320, 310],
+      "pos": [
+        0,
+        0
+      ],
+      "size": [
+        320,
+        310
+      ],
       "flags": {},
       "order": 0,
       "mode": 0,
       "inputs": [],
       "outputs": [
-        {"name": "IMAGE", "type": "IMAGE", "links": [1], "slot_index": 0},
-        {"name": "MASK", "type": "MASK", "links": null, "slot_index": 1}
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            1
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null,
+          "slot_index": 1
+        }
       ],
-      "properties": {"Node name for S&R": "LoadImage"},
-      "widgets_values": ["example.png", "image"],
+      "properties": {
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ],
       "title": "Input image"
     },
     {
       "id": 7,
       "type": "ImageScaleToMaxDimension",
-      "pos": [0, 360],
-      "size": [300, 100],
+      "pos": [
+        0,
+        360
+      ],
+      "size": [
+        300,
+        100
+      ],
       "flags": {},
       "order": 1,
       "mode": 0,
       "inputs": [
-        {"name": "image", "type": "IMAGE", "link": 1}
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 1
+        }
       ],
       "outputs": [
-        {"name": "IMAGE", "type": "IMAGE", "links": [2, 8], "slot_index": 0}
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            2,
+            8
+          ],
+          "slot_index": 0
+        }
       ],
-      "properties": {"Node name for S&R": "ImageScaleToMaxDimension"},
-      "widgets_values": ["lanczos", 1280],
+      "properties": {
+        "Node name for S&R": "ImageScaleToMaxDimension"
+      },
+      "widgets_values": [
+        "lanczos",
+        1280
+      ],
       "title": "Upscale (max side 1280)"
     },
     {
       "id": 2,
       "type": "LoadSAM3Model",
-      "pos": [0, 520],
-      "size": [320, 110],
+      "pos": [
+        0,
+        520
+      ],
+      "size": [
+        320,
+        110
+      ],
       "flags": {},
       "order": 2,
       "mode": 0,
@@ -50,103 +102,270 @@
         {
           "name": "sam3_model_config",
           "type": "SAM3_MODEL_CONFIG",
-          "links": [3],
+          "links": [
+            3
+          ],
           "slot_index": 0
         }
       ],
-      "properties": {"Node name for S&R": "LoadSAM3Model"},
-      "widgets_values": ["sam3.safetensors", "auto", false],
+      "properties": {
+        "Node name for S&R": "LoadSAM3Model"
+      },
+      "widgets_values": [
+        "sam3.safetensors",
+        "auto",
+        false
+      ],
       "title": "Load SAM3 (DGX-Spark)"
     },
     {
       "id": 3,
       "type": "SAM3Grounding",
-      "pos": [380, 80],
-      "size": [320, 220],
+      "pos": [
+        380,
+        80
+      ],
+      "size": [
+        320,
+        220
+      ],
       "flags": {},
       "order": 3,
       "mode": 0,
       "inputs": [
-        {"name": "sam3_model_config", "type": "SAM3_MODEL_CONFIG", "link": 3},
-        {"name": "image", "type": "IMAGE", "link": 2},
-        {"name": "positive_boxes", "type": "SAM3_BOXES_PROMPT", "link": null},
-        {"name": "negative_boxes", "type": "SAM3_BOXES_PROMPT", "link": null}
+        {
+          "name": "sam3_model_config",
+          "type": "SAM3_MODEL_CONFIG",
+          "link": 3
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "positive_boxes",
+          "type": "SAM3_BOXES_PROMPT",
+          "link": null
+        },
+        {
+          "name": "negative_boxes",
+          "type": "SAM3_BOXES_PROMPT",
+          "link": null
+        }
       ],
       "outputs": [
-        {"name": "masks", "type": "MASK", "links": [4], "slot_index": 0},
-        {"name": "visualization", "type": "IMAGE", "links": null, "slot_index": 1},
-        {"name": "boxes", "type": "STRING", "links": [5], "slot_index": 2},
-        {"name": "scores", "type": "STRING", "links": [6], "slot_index": 3}
+        {
+          "name": "masks",
+          "type": "MASK",
+          "links": [
+            4
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "visualization",
+          "type": "IMAGE",
+          "links": null,
+          "slot_index": 1
+        },
+        {
+          "name": "boxes",
+          "type": "STRING",
+          "links": [
+            5
+          ],
+          "slot_index": 2
+        },
+        {
+          "name": "scores",
+          "type": "STRING",
+          "links": [
+            6
+          ],
+          "slot_index": 3
+        }
       ],
-      "properties": {"Node name for S&R": "SAM3Grounding"},
-      "widgets_values": [0.15, "circular metal end", -1],
+      "properties": {
+        "Node name for S&R": "SAM3Grounding"
+      },
+      "widgets_values": [
+        0.15,
+        "circular metal end",
+        -1
+      ],
       "title": "SAM3 Text Segmentation"
     },
     {
       "id": 4,
       "type": "CountSAM3Detections",
-      "pos": [760, 80],
-      "size": [340, 220],
+      "pos": [
+        760,
+        80
+      ],
+      "size": [
+        340,
+        220
+      ],
       "flags": {},
       "order": 4,
       "mode": 0,
       "inputs": [
-        {"name": "scores", "type": "STRING", "link": 6},
-        {"name": "image", "type": "IMAGE", "link": 8},
-        {"name": "masks", "type": "MASK", "link": 4},
-        {"name": "boxes", "type": "STRING", "link": 5}
+        {
+          "name": "scores",
+          "type": "STRING",
+          "link": 6
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "link": 8
+        },
+        {
+          "name": "masks",
+          "type": "MASK",
+          "link": 4
+        },
+        {
+          "name": "boxes",
+          "type": "STRING",
+          "link": 5
+        }
       ],
       "outputs": [
-        {"name": "count", "type": "INT", "links": [9], "slot_index": 0},
-        {"name": "summary", "type": "STRING", "links": [10], "slot_index": 1},
-        {"name": "image", "type": "IMAGE", "links": [7], "slot_index": 2}
+        {
+          "name": "count",
+          "type": "INT",
+          "links": [
+            9
+          ],
+          "slot_index": 0
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "links": [
+            10
+          ],
+          "slot_index": 1
+        },
+        {
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            7
+          ],
+          "slot_index": 2
+        }
       ],
-      "properties": {"Node name for S&R": "CountSAM3Detections"},
-      "widgets_values": ["circular metal end", 0.0, true, 5.0, 0.25, 0, 0],
+      "properties": {
+        "Node name for S&R": "CountSAM3Detections"
+      },
+      "widgets_values": [
+        "circular metal end",
+        0.0,
+        true,
+        5.0,
+        0.25,
+        0,
+        0
+      ],
       "title": "Count SAM3 Detections"
     },
     {
       "id": 5,
       "type": "SaveImage",
-      "pos": [1140, 80],
-      "size": [360, 280],
+      "pos": [
+        1140,
+        80
+      ],
+      "size": [
+        360,
+        280
+      ],
       "flags": {},
       "order": 5,
       "mode": 0,
       "inputs": [
-        {"name": "images", "type": "IMAGE", "link": 7}
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 7
+        }
       ],
       "outputs": [],
-      "properties": {"Node name for S&R": "SaveImage"},
-      "widgets_values": ["synth_runs/sam3_count/count"],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "synth_runs/sam3_count/count"
+      ],
       "title": "Count overlay PNG"
     },
     {
       "id": 8,
       "type": "SaveCountJSON",
-      "pos": [1140, 400],
-      "size": [360, 220],
+      "pos": [
+        1140,
+        400
+      ],
+      "size": [
+        360,
+        220
+      ],
       "flags": {},
       "order": 6,
       "mode": 0,
       "inputs": [
-        {"name": "count", "type": "INT", "link": 9},
-        {"name": "summary", "type": "STRING", "link": 10},
-        {"name": "boxes", "type": "STRING", "link": 11},
-        {"name": "scores", "type": "STRING", "link": 12}
+        {
+          "name": "count",
+          "type": "INT",
+          "link": 9
+        },
+        {
+          "name": "summary",
+          "type": "STRING",
+          "link": 10
+        },
+        {
+          "name": "boxes",
+          "type": "STRING",
+          "link": 11
+        },
+        {
+          "name": "scores",
+          "type": "STRING",
+          "link": 12
+        }
       ],
       "outputs": [
-        {"name": "path", "type": "STRING", "links": null, "slot_index": 0}
+        {
+          "name": "path",
+          "type": "STRING",
+          "links": null,
+          "slot_index": 0
+        }
       ],
-      "properties": {"Node name for S&R": "SaveCountJSON"},
-      "widgets_values": ["synth_runs/sam3_count/count", ""],
+      "properties": {
+        "Node name for S&R": "SaveCountJSON"
+      },
+      "widgets_values": [
+        "synth_runs/sam3_count/count",
+        ""
+      ],
       "title": "Count JSON"
     },
     {
       "id": 6,
       "type": "Note",
-      "pos": [0, 700],
-      "size": [560, 180],
+      "pos": [
+        0,
+        700
+      ],
+      "size": [
+        560,
+        220
+      ],
       "flags": {},
       "order": 7,
       "mode": 0,
@@ -154,28 +373,112 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "ATAJO 1x1 (sin tiling). Uso diario: sam3_count_tiled.\nDefaults alineados con preset rebar_ends.\nPreferir prompts cortos. Shape filter ON, max_aspect 5."
+        "DEBUG ONLY \u2014 atajo 1\u00d71 sin tiling. NO usar para inventario diario.\n\nOperaci\u00f3n diaria / producci\u00f3n: sam3_count_tiled.json\nEquivalente 1\u00d71 en producci\u00f3n: tiled con auto_grid OFF + grid 1\u00d71.\n\nObject-agnostic; starter widgets alineados con rebar_ends (prompt corto, thr 0.15, shape filter, max_aspect 5).\nSin CLAHE/Unsharp en este grafo \u2014 preferir tiled si necesitas preprocess.\n"
       ]
     }
   ],
   "links": [
-    [1, 1, 0, 7, 0, "IMAGE"],
-    [2, 7, 0, 3, 1, "IMAGE"],
-    [3, 2, 0, 3, 0, "SAM3_MODEL_CONFIG"],
-    [4, 3, 0, 4, 2, "MASK"],
-    [5, 3, 2, 4, 3, "STRING"],
-    [6, 3, 3, 4, 0, "STRING"],
-    [7, 4, 2, 5, 0, "IMAGE"],
-    [8, 7, 0, 4, 1, "IMAGE"],
-    [9, 4, 0, 8, 0, "INT"],
-    [10, 4, 1, 8, 1, "STRING"],
-    [11, 3, 2, 8, 2, "STRING"],
-    [12, 3, 3, 8, 3, "STRING"]
+    [
+      1,
+      1,
+      0,
+      7,
+      0,
+      "IMAGE"
+    ],
+    [
+      2,
+      7,
+      0,
+      3,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      2,
+      0,
+      3,
+      0,
+      "SAM3_MODEL_CONFIG"
+    ],
+    [
+      4,
+      3,
+      0,
+      4,
+      2,
+      "MASK"
+    ],
+    [
+      5,
+      3,
+      2,
+      4,
+      3,
+      "STRING"
+    ],
+    [
+      6,
+      3,
+      3,
+      4,
+      0,
+      "STRING"
+    ],
+    [
+      7,
+      4,
+      2,
+      5,
+      0,
+      "IMAGE"
+    ],
+    [
+      8,
+      7,
+      0,
+      4,
+      1,
+      "IMAGE"
+    ],
+    [
+      9,
+      4,
+      0,
+      8,
+      0,
+      "INT"
+    ],
+    [
+      10,
+      4,
+      1,
+      8,
+      1,
+      "STRING"
+    ],
+    [
+      11,
+      3,
+      2,
+      8,
+      2,
+      "STRING"
+    ],
+    [
+      12,
+      3,
+      3,
+      8,
+      3,
+      "STRING"
+    ]
   ],
   "groups": [],
   "config": {},
   "extra": {
-    "note": "1x1 shortcut aligned with rebar_ends preset. Prefer sam3_count_tiled."
+    "note": "DEBUG ONLY 1x1 shortcut. Production = sam3_count_tiled."
   },
   "version": 0.4
 }

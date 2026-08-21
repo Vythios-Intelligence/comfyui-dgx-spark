@@ -47,6 +47,18 @@ class SaveCountJSON:
                         "tooltip": "Optional extra JSON object merged into output.",
                     },
                 ),
+                "counts_json": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": True,
+                        "forceInput": True,
+                        "tooltip": (
+                            "Per-object breakdown from SAM3TiledCountByObject "
+                            "(merged into output as 'objects' / 'total')."
+                        ),
+                    },
+                ),
             },
         }
 
@@ -64,6 +76,7 @@ class SaveCountJSON:
         scores: str,
         filename_prefix: str,
         meta: str = "",
+        counts_json: str = "",
     ):
         try:
             import folder_paths  # type: ignore
@@ -92,6 +105,23 @@ class SaveCountJSON:
                     extra = parsed
             except (TypeError, ValueError):
                 extra = {"meta_raw": meta}
+
+        if counts_json and str(counts_json).strip():
+            try:
+                parsed_counts = json.loads(counts_json)
+                if isinstance(parsed_counts, dict):
+                    # Prefer breakdown fields from ByObject; keep total/count consistent.
+                    if "objects" in parsed_counts:
+                        extra["objects"] = parsed_counts["objects"]
+                    if "total" in parsed_counts:
+                        extra["total"] = parsed_counts["total"]
+                    for k, v in parsed_counts.items():
+                        if k not in ("objects", "total"):
+                            extra.setdefault(k, v)
+                elif isinstance(parsed_counts, list):
+                    extra["objects"] = parsed_counts
+            except (TypeError, ValueError):
+                extra["counts_json_raw"] = counts_json
 
         payload = {
             "count": int(count),

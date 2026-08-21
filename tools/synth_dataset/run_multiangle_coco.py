@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Smoke pipeline for ComfyUI SAM3 staging (YOLO → COCO + viz).
+"""Smoke pipeline for ComfyUI SAM3 staging (YOLO → COCO + viz) + Isaac render hook.
 
 Modes:
-  coco   — 1 image → N Qwen multiangle views → SAM3 → YOLO → COCO
-  label  — image(s) → SAM3 only → YOLO → COCO (+ visualizations)
-  masks  — image(s) → SAM3 masks overlay only (no YOLO/COCO)
-  count  — image(s) → SAM3 count (masks + number; same as UI sam3_count)
-  record — stub
+  coco     — 1 image → N Qwen multiangle views → SAM3 → YOLO → COCO
+  label    — image(s) → SAM3 only → YOLO → COCO (+ visualizations)
+  masks    — image(s) → SAM3 masks overlay only (no YOLO/COCO)
+  count    — image(s) → SAM3 count (default: shared sam3_count_tiled; Path B: twostage)
+  render   — Isaac NGC smoke (docker) → COCO under ISAAC_DATA_ROOT
+  validate — integrity-check a COCO instances.json
 
 Uses ComfyUI-SAM3-DGX-Spark (SAM3Grounding + SaveYOLOLabels / CountSAM3Detections).
 Staging only under:
   /srv/vythios/shared/comfy/output/synth_runs/<run_id>/
+Isaac runs under:
+  $ISAAC_DATA_ROOT/output/runs/<run_id>/  (default /srv/vythios/shared/isaac)
 
 Runtime workflows (always):
   /srv/vythios/shared/comfy/user/default/workflows/
@@ -26,6 +29,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -50,6 +54,7 @@ from lib.yolo_to_coco_staging import export_staging_coco  # noqa: E402
 from sam3_annotate_comfy import (  # noqa: E402
     annotate_images_comfy,
     run_count_tiled_multiprompt,
+    run_count_two_stage,
     run_count_via_comfy,
     run_masks_overlay,
 )
@@ -88,11 +93,19 @@ COMFY_WORKFLOWS = Path("/srv/vythios/shared/comfy/user/default/workflows")
 DEFAULT_WORKFLOW = COMFY_WORKFLOWS / "multiangle_qwen_edit_2511.json"
 DEFAULT_SAM3_WORKFLOW = COMFY_WORKFLOWS / "sam3_label.json"
 DEFAULT_COUNT_TILED_WORKFLOW = COMFY_WORKFLOWS / "sam3_count_tiled.json"
+DEFAULT_COUNT_TWOSTAGE_WORKFLOW = COMFY_WORKFLOWS / "sam3_count_twostage.json"
 DEFAULT_COCO = HERE / "ontologies" / "construction_ppe.json"
+DEFAULT_REBAR_COCO = HERE / "ontologies" / "construction_rebar.json"
 DEFAULT_OUT_ROOT = Path("/srv/vythios/shared/comfy/output/synth_runs")
 DEFAULT_INPUT_DIR = Path("/srv/vythios/shared/comfy/input")
 DEFAULT_ANGLES = "0,72,144,216,288"
 COUNT_PRESETS_PATH = HERE / "presets" / "count_presets.json"
+DEFAULT_ISAAC_DATA_ROOT = Path(
+    os.environ.get("ISAAC_DATA_ROOT", "/srv/vythios/shared/isaac")
+)
+ISAAC_SMOKE_SH = Path(
+    "/srv/vythios/shared/projects/gomez/isaac/scripts/run_smoke.sh"
+)
 
 # Preset key → CLI flags that mean "user overrode this field".
 _PRESET_CLI_FLAGS: dict[str, tuple[str, ...]] = {
@@ -110,6 +123,9 @@ _PRESET_CLI_FLAGS: dict[str, tuple[str, ...]] = {
     "tile_grid": ("--tile-grid",),
     "tile_overlap": ("--tile-overlap",),
     "centroid_dedup_px": ("--centroid-dedup",),
+    "two_stage": ("--two-stage", "--no-two-stage"),
+    "roi_prompt": ("--roi-prompt",),
+    "roi_confidence": ("--roi-confidence",),
 }
 
 
@@ -120,7 +136,42 @@ def log(msg: str) -> None:
 def load_count_presets() -> dict:
     if not COUNT_PRESETS_PATH.is_file():
         return {}
-    return json.loads(COUNT_PRESETS_PATH.read_text(encoding="utf-8"))
+    raw = json.loads(COUNT_PRESETS_PATH.read_text(encoding="utf-8"))
+    # Ignore documentation keys (e.g. "_meta").
+    return {k: v for k, v in raw.items() if not str(k).startswith("_") and isinstance(v, dict)}
+
+
+def normalize_count_prompts(args: argparse.Namespace) -> list[str]:
+    """Return object lines for ByObject (1 entry = 1 object; may contain ``|`` synonyms).
+
+    ``--prompt`` is ``action=append`` (list). A preset may set a single string.
+    ``--extra-prompts a,b`` only valid with exactly one object → mapped to ``|``.
+    """
+    raw = getattr(args, "prompt", None)
+    if raw is None or raw == "":
+        objects: list[str] = []
+    elif isinstance(raw, list):
+        objects = [str(p).strip() for p in raw if str(p).strip()]
+    else:
+        objects = [str(raw).strip()] if str(raw).strip() else []
+
+    extra = [
+        p.strip()
+        for p in (getattr(args, "extra_prompts", None) or "").split(",")
+        if p.strip()
+    ]
+    if extra:
+        if len(objects) != 1:
+            raise SystemExit(
+                "--extra-prompts only allowed with a single --prompt "
+                "(synonyms of one object); with multiple --prompt flags, "
+                "put synonyms on the same flag with '|' "
+                "(e.g. --prompt 'circular metal end | rebar end')"
+            )
+        # Map extras onto the same object line with | (ByObject synonym syntax).
+        merged = [objects[0]] + [e for e in extra if e != objects[0]]
+        objects = [" | ".join(merged)]
+    return objects
 
 
 def _cli_has(argv: Sequence[str], *options: str) -> bool:
@@ -151,10 +202,11 @@ def apply_count_preset(
         return not _cli_has(argv, *_PRESET_CLI_FLAGS[key])
 
     if _take("prompt") and p.get("prompt"):
-        args.prompt = str(p["prompt"])
+        # Preset supplies one object line; keep as list for action=append consumers.
+        args.prompt = [str(p["prompt"])]
     if _take("label"):
         if getattr(args, "label", None) in (None, ""):
-            args.label = p.get("label", args.prompt)
+            args.label = p.get("label", p.get("prompt"))
     if _take("confidence") and "confidence" in p:
         args.sam3_confidence = float(p["confidence"])
     if _take("max_aspect") and "max_aspect" in p:
@@ -179,12 +231,19 @@ def apply_count_preset(
         args.tile_overlap = float(p["tile_overlap"])
     if _take("centroid_dedup_px") and "centroid_dedup_px" in p:
         args.centroid_dedup = float(p["centroid_dedup_px"])
+    if _take("two_stage") and "two_stage" in p:
+        args.two_stage = bool(p["two_stage"])
+    if _take("roi_prompt") and p.get("roi_prompt"):
+        args.roi_prompt = str(p["roi_prompt"])
+    if _take("roi_confidence") and "roi_confidence" in p:
+        args.roi_confidence = float(p["roi_confidence"])
 
     log(
         f"preset={name}: prompt={args.prompt!r} thr={args.sam3_confidence} "
         f"max_aspect={args.max_aspect} clahe={args.clahe} unsharp={args.unsharp} "
         f"auto_grid={args.auto_grid} grid={args.tile_grid} "
         f"overlap={args.tile_overlap} centroid_dedup={args.centroid_dedup} "
+        f"two_stage={getattr(args, 'two_stage', False)} "
         f"(CLI overrides preserved when flags were passed)"
     )
 
@@ -386,6 +445,14 @@ def cmd_coco(args: argparse.Namespace) -> int:
     if not src_image.is_file():
         raise SystemExit(f"image not found: {src_image}")
 
+    if getattr(args, "count_gate", False) and not (
+        getattr(args, "gate_prompt", None) or ""
+    ).strip():
+        raise SystemExit(
+            "--count-gate requires --gate-prompt "
+            "(e.g. --gate-prompt 'circular metal end')"
+        )
+
     info = require_sam3_nodes()
 
     run_id = args.run_id or datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -399,10 +466,13 @@ def cmd_coco(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "mode": "coco",
+                "source": "qwen_augmented",
                 "source_image": str(src_image),
                 "source_coco": str(args.source_coco),
                 "angles": args.angles,
                 "labeler": "comfyui_sam3_dgx_spark",
+                "count_gate": bool(getattr(args, "count_gate", False)),
+                "max_count_delta": getattr(args, "max_count_delta", None),
                 "merge_train": False,
                 "started": datetime.now(timezone.utc).isoformat(),
             },
@@ -430,6 +500,18 @@ def cmd_coco(args: argparse.Namespace) -> int:
         filename_prefix=prefix,
     )
 
+    gate_report: list[dict] = []
+    if getattr(args, "count_gate", False):
+        generated, gate_report = _apply_count_gate(
+            seed_image=src_image,
+            views=generated,
+            args=args,
+            object_info=info,
+            run_dir=run_dir,
+        )
+        if not generated:
+            raise SystemExit("count gate rejected all views; nothing to annotate")
+
     log(f"SAM3 annotate {len(generated)} images (ComfyUI-SAM3-DGX-Spark)")
     annotate_images_comfy(
         generated,
@@ -451,7 +533,11 @@ def cmd_coco(args: argparse.Namespace) -> int:
         yolo_dir=yolo_dir,
         coco_dir=coco_dir,
         n_images=len(generated),
-        meta_extra={"n_generated": len(generated)},
+        meta_extra={
+            "n_generated": len(generated),
+            "source": "qwen_augmented",
+            "count_gate_report": gate_report or None,
+        },
     )
     return 0
 
@@ -464,16 +550,22 @@ def cmd_label(args: argparse.Namespace) -> int:
             raise SystemExit(f"image not found: {p}")
 
     classes = parse_classes(args.classes)
+    source_coco_path = getattr(args, "source_coco", None)
     if classes:
         source_coco = ontology_from_classes(classes)
         allow_identity = True
         complete_absence = False
         source_desc = f"classes={classes}"
-    else:
-        source_coco = json.loads(Path(args.source_coco).read_text(encoding="utf-8"))
+    elif source_coco_path:
+        source_coco = json.loads(Path(source_coco_path).read_text(encoding="utf-8"))
         allow_identity = False
         complete_absence = not args.no_complete_absence
-        source_desc = str(args.source_coco)
+        source_desc = str(source_coco_path)
+    else:
+        raise SystemExit(
+            "label requires --classes (e.g. --classes 'circular metal end,brick') "
+            "or --source-coco PATH (ontology JSON)"
+        )
 
     info = require_sam3_nodes()
 
@@ -496,6 +588,7 @@ def cmd_label(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "mode": "label",
+                "source": getattr(args, "source", None) or "real",
                 "source_images": [str(p) for p in images],
                 "source_coco": source_desc,
                 "classes": classes or None,
@@ -596,23 +689,30 @@ def cmd_masks(args: argparse.Namespace) -> int:
 
 
 def cmd_count(args: argparse.Namespace) -> int:
-    """SAM3 open-vocab count — one masks+number PNG (optional tiling / multi-prompt)."""
+    """SAM3 open-vocab count — one masks+number PNG (optional tiling / multi-object)."""
     apply_count_preset(args)
     images = [Path(p) for p in args.image]
     for p in images:
         if not p.is_file():
             raise SystemExit(f"image not found: {p}")
 
-    prompt = (args.prompt or "").strip()
-    if not prompt:
-        raise SystemExit("--prompt or --preset is required (e.g. --preset rebar_ends)")
+    try:
+        objects = normalize_count_prompts(args)
+    except SystemExit:
+        raise
+    if not objects:
+        presets = sorted(load_count_presets())
+        hint = f" or --preset {{{', '.join(presets)}}}" if presets else ""
+        raise SystemExit(
+            "--prompt or --preset is required "
+            f"(e.g. --prompt 'circular metal end' --prompt brick{hint}). "
+            "One --prompt flag = one object; synonyms: --prompt 'a | b'."
+        )
 
-    extra = [
-        p.strip()
-        for p in (args.extra_prompts or "").split(",")
-        if p.strip()
-    ]
-    prompts = [prompt] + [p for p in extra if p != prompt]
+    # Object lines passed to ByObject (newline-separated in the node).
+    prompts = objects
+    # Primary phrase for single-object paths (1x1 / two_stage / roi fallback).
+    prompt = objects[0].split("|", 1)[0].strip()
 
     try:
         gx_s, gy_s = str(args.tile_grid).lower().split("x", 1)
@@ -621,22 +721,80 @@ def cmd_count(args: argparse.Namespace) -> int:
         raise SystemExit(f"invalid --tile-grid {args.tile_grid!r} (use e.g. 2x2)") from exc
 
     auto_grid = bool(args.auto_grid)
-    use_tiled = auto_grid or grid_x > 1 or grid_y > 1 or len(prompts) > 1
+    two_stage = bool(getattr(args, "two_stage", False))
+    if two_stage and len(objects) > 1:
+        raise SystemExit(
+            "--two-stage is single-object only; pass one --prompt "
+            "(or omit --two-stage for ByObject multi-object tiled count)"
+        )
+    use_tiled = (
+        two_stage
+        or auto_grid
+        or grid_x > 1
+        or grid_y > 1
+        or len(prompts) > 1
+    )
+    if (
+        auto_grid
+        and grid_x == 1
+        and grid_y == 1
+        and _cli_has(sys.argv[1:], "--tile-grid")
+        and not two_stage
+    ):
+        log(
+            "NOTE: --tile-grid 1x1 does not disable tiling while --auto-grid is on; "
+            "use --no-auto-grid --tile-grid 1x1 for a true 1×1 path"
+        )
+    if not use_tiled and _cli_has(sys.argv[1:], "--count-workflow"):
+        log(
+            "NOTE: --count-workflow is ignored on the host-built 1×1 path; "
+            "UI sam3_count.json is not loaded here. Prefer tiled with "
+            "--no-auto-grid --tile-grid 1x1 for a shared-workflow 1×1 run"
+        )
     require_sam3_nodes(need_yolo=False, need_count=not use_tiled)
     if use_tiled:
         info = wf_smoke.api("/object_info")
-        for req in (
-            "LoadSAM3Model",
-            "SAM3TiledCount",
-            "ImageScaleToMaxDimension",
-            "ImageCLAHE",
-            "ImageUnsharp",
-        ):
-            if req not in info:
-                raise SystemExit(f"ComfyUI missing node {req!r}")
-        wf_count = Path(
-            getattr(args, "count_workflow", None) or DEFAULT_COUNT_TILED_WORKFLOW
-        )
+        # --count-workflow defaults to tiled; when two_stage, only honor it if explicit.
+        explicit_wf = _cli_has(sys.argv[1:], "--count-workflow")
+        if two_stage:
+            for req in ("LoadSAM3Model", "SAM3TwoStageCount"):
+                if req not in info:
+                    raise SystemExit(
+                        f"ComfyUI missing node {req!r} "
+                        "(reload SynthYOLO after adding SAM3TwoStageCount)"
+                    )
+            wf_count = (
+                Path(args.count_workflow)
+                if explicit_wf
+                else DEFAULT_COUNT_TWOSTAGE_WORKFLOW
+            )
+        else:
+            # Prefer ByObject; fall back to legacy SAM3TiledCount until Comfy reload.
+            need = [
+                "LoadSAM3Model",
+                "ImageScaleToMaxDimension",
+                "ImageCLAHE",
+                "ImageUnsharp",
+            ]
+            if "SAM3TiledCountByObject" in info:
+                need.append("SAM3TiledCountByObject")
+            elif "SAM3TiledCount" in info:
+                need.append("SAM3TiledCount")
+                log(
+                    "NOTE: SAM3TiledCountByObject missing — using legacy SAM3TiledCount "
+                    "(reload ComfyUI-SynthYOLO for per-object counts)"
+                )
+            else:
+                need.append("SAM3TiledCountByObject")
+            for req in need:
+                if req not in info:
+                    raise SystemExit(f"ComfyUI missing node {req!r}")
+            wf_count = (
+                Path(args.count_workflow)
+                if explicit_wf
+                else DEFAULT_COUNT_TILED_WORKFLOW
+            )
+        args.count_workflow = wf_count
         if not wf_count.is_file():
             raise SystemExit(
                 f"shared count workflow missing: {wf_count}\n"
@@ -670,7 +828,44 @@ def cmd_count(args: argparse.Namespace) -> int:
             out_path = run_dir / "count.png"
         else:
             out_path = run_dir / f"count_{src.stem}.png"
-        if use_tiled:
+        if use_tiled and two_stage:
+            log(
+                f"SAM3 count (two-stage ROI): {src_use.name} prompts={prompts} "
+                f"roi={getattr(args, 'roi_prompt', None)!r} "
+                f"grid={args.tile_grid} thr={args.sam3_confidence}"
+            )
+            meta = run_count_two_stage(
+                src_use,
+                prompts=prompts,
+                confidence=args.sam3_confidence,
+                out_path=out_path,
+                comfy_input=Path(args.comfy_input),
+                comfy_output=Path(args.comfy_output),
+                run_prompt=run_prompt,
+                ui_to_api=wf_smoke.ui_to_api,
+                object_info=object_info,
+                label=label,
+                roi_prompt=str(
+                    getattr(args, "roi_prompt", None) or prompt
+                ),
+                roi_confidence=float(getattr(args, "roi_confidence", 0.15)),
+                min_score=args.min_score,
+                max_side=args.max_side,
+                checkpoint=args.checkpoint,
+                tile_grid=str(args.tile_grid),
+                tile_overlap=args.tile_overlap,
+                nms_iou=nms_iou,
+                nms_mode=args.nms_mode,
+                shape_filter=not args.no_shape_filter,
+                max_aspect=args.max_aspect,
+                min_extent=args.min_extent,
+                min_area=args.min_area,
+                max_area=args.max_area,
+                auto_grid=auto_grid,
+                centroid_dedup_px=float(getattr(args, "centroid_dedup", 0.0)),
+                workflow=Path(args.count_workflow),
+            )
+        elif use_tiled:
             log(
                 f"SAM3 count (shared sam3_count_tiled): {src_use.name} prompts={prompts} "
                 f"grid={args.tile_grid} auto_grid={auto_grid} thr={args.sam3_confidence}"
@@ -702,9 +897,7 @@ def cmd_count(args: argparse.Namespace) -> int:
                 centroid_dedup_px=float(getattr(args, "centroid_dedup", 0.0)),
                 clahe=float(args.clahe),
                 unsharp=float(args.unsharp),
-                workflow=Path(
-                    getattr(args, "count_workflow", None) or DEFAULT_COUNT_TILED_WORKFLOW
-                ),
+                workflow=Path(args.count_workflow),
             )
         else:
             log(
@@ -738,12 +931,14 @@ def cmd_count(args: argparse.Namespace) -> int:
         }
         results.append(row)
         count_json = {
-            "count": int(meta.get("n_masks") or meta.get("count") or 0),
+            "count": int(meta.get("n_masks") or meta.get("count") or meta.get("total") or 0),
             "summary": meta.get("summary"),
+            "objects": meta.get("per_object") or meta.get("objects"),
             "boxes": meta.get("boxes"),
             "scores": meta.get("scores"),
             "image": str(src),
             "prompt": prompt,
+            "prompts": prompts,
             "confidence": args.sam3_confidence,
             "preset": getattr(args, "preset", None),
             "grid_reason": meta.get("grid_reason"),
@@ -756,13 +951,33 @@ def cmd_count(args: argparse.Namespace) -> int:
         cj_path.write_text(json.dumps(count_json, indent=2) + "\n", encoding="utf-8")
         log(f"  {meta.get('summary')} → {out_path} + {cj_path.name} ({meta.get('total_s')}s)")
 
+    # Aggregate per-object totals across images (when ByObject returned breakdown).
+    per_object_agg: list[dict] = []
+    by_name: dict[str, dict] = {}
+    for row in results:
+        for entry in row.get("per_object") or row.get("objects") or []:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("object") or entry.get("name") or "").strip()
+            if not name:
+                continue
+            slot = by_name.setdefault(
+                name, {"object": name, "total": 0, "per_image": []}
+            )
+            c = int(entry.get("count") or 0)
+            slot["total"] += c
+            slot["per_image"].append({"image": row.get("image"), "count": c})
+    per_object_agg = list(by_name.values())
+
     (run_dir / "run_meta.json").write_text(
         json.dumps(
             {
                 "mode": "count",
+                "source": getattr(args, "source", None) or "real",
                 "preset": getattr(args, "preset", None),
                 "prompt": prompt,
                 "prompts": prompts,
+                "per_object": per_object_agg or None,
                 "label": label,
                 "clahe": float(args.clahe),
                 "unsharp": float(args.unsharp),
@@ -773,6 +988,24 @@ def cmd_count(args: argparse.Namespace) -> int:
                 "tile_grid": args.tile_grid,
                 "tile_overlap": args.tile_overlap,
                 "nms_iou": args.nms_iou,
+                "nms_mode": getattr(args, "nms_mode", None),
+                "auto_grid": auto_grid,
+                "two_stage": two_stage,
+                "centroid_dedup": float(getattr(args, "centroid_dedup", 0.0) or 0.0),
+                "roi_prompt": getattr(args, "roi_prompt", None) if two_stage else None,
+                "roi_confidence": (
+                    float(getattr(args, "roi_confidence", 0.15)) if two_stage else None
+                ),
+                "count_workflow": (
+                    str(getattr(args, "count_workflow", "") or "")
+                    if use_tiled
+                    else None
+                ),
+                "path": (
+                    "two_stage"
+                    if two_stage
+                    else ("tiled" if use_tiled else "host_1x1")
+                ),
                 "results": results,
                 "finished": datetime.now(timezone.utc).isoformat(),
             },
@@ -785,14 +1018,116 @@ def cmd_count(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_record(_args: argparse.Namespace) -> int:
-    print(
-        "mode 'record' is not implemented yet.\n"
-        "Planned: extract frames → optional multiangle → SAM3 with --classes → COCO staging.\n"
-        "Use mode 'label', 'masks', 'count', or 'coco'.",
-        file=sys.stderr,
+def _count_one(image: Path, args: argparse.Namespace, object_info: dict, out_path: Path) -> int:
+    """Return integer count via tiled SAM3 (shared workflow)."""
+    gate = (getattr(args, "gate_prompt", None) or "").strip()
+    if not gate:
+        raise SystemExit(
+            "--gate-prompt is required when --count-gate is set "
+            "(e.g. --gate-prompt 'circular metal end')"
+        )
+    prompts = [gate]
+    meta = run_count_tiled_multiprompt(
+        image,
+        prompts=prompts,
+        confidence=float(getattr(args, "sam3_confidence", 0.15)),
+        out_path=out_path,
+        comfy_input=Path(args.comfy_input),
+        comfy_output=Path(args.comfy_output),
+        run_prompt=run_prompt,
+        ui_to_api=wf_smoke.ui_to_api,
+        object_info=object_info,
+        max_side=int(getattr(args, "gate_max_side", 1280)),
+        auto_grid=True,
     )
-    return 2
+    # Prefer explicit count fields from node/json
+    for key in ("count", "n_kept", "n_dets"):
+        if key in meta and meta[key] is not None:
+            return int(meta[key])
+    summary = meta.get("summary") or ""
+    # summary often like "count=36 ..."
+    if "count=" in str(summary):
+        try:
+            return int(str(summary).split("count=")[1].split()[0].strip(","))
+        except Exception:  # noqa: BLE001
+            pass
+    return int(meta.get("n_raw_dets") or 0)
+
+
+def _apply_count_gate(
+    *,
+    seed_image: Path,
+    views: list[Path],
+    args: argparse.Namespace,
+    object_info: dict,
+    run_dir: Path,
+) -> tuple[list[Path], list[dict]]:
+    gate_dir = run_dir / "count_gate"
+    gate_dir.mkdir(parents=True, exist_ok=True)
+    max_delta = int(getattr(args, "max_count_delta", 0) or 0)
+    log(f"count gate: seed vs views (max_delta={max_delta})")
+    seed_count = _count_one(seed_image, args, object_info, gate_dir / "seed_count.png")
+    log(f"  seed count={seed_count}")
+    kept: list[Path] = []
+    report: list[dict] = [{"image": str(seed_image), "role": "seed", "count": seed_count}]
+    for view in views:
+        c = _count_one(view, args, object_info, gate_dir / f"{view.stem}_count.png")
+        delta = abs(c - seed_count)
+        ok = delta <= max_delta
+        report.append(
+            {
+                "image": str(view),
+                "role": "view",
+                "count": c,
+                "delta": delta,
+                "pass": ok,
+            }
+        )
+        log(f"  view {view.name}: count={c} delta={delta} {'PASS' if ok else 'REJECT'}")
+        if ok:
+            kept.append(view)
+    (gate_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return kept, report
+
+
+def cmd_render(args: argparse.Namespace) -> int:
+    """Run Isaac NGC smoke script → COCO under ISAAC_DATA_ROOT."""
+    smoke = Path(args.smoke_script)
+    if not smoke.is_file():
+        raise SystemExit(f"Isaac smoke script not found: {smoke}")
+    env = os.environ.copy()
+    env["ISAAC_DATA_ROOT"] = str(args.isaac_data_root)
+    n = int(args.num_objects)
+    env["NUM_OBJECTS"] = str(n)
+    # Legacy env still read by some Isaac smoke scripts.
+    env["NUM_REBARS"] = str(n)
+    env["CATEGORY"] = str(getattr(args, "category", None) or "rebar")
+    env["SEED"] = str(args.seed)
+    if args.run_id:
+        env["RUN_ID"] = args.run_id
+    log(
+        f"isaac render via {smoke} "
+        f"(NUM_OBJECTS={n} CATEGORY={env['CATEGORY']})"
+    )
+    proc = subprocess.run(["bash", str(smoke)], env=env, check=False)
+    if proc.returncode == 77:
+        log(
+            "Docker permission blocked. Ask admin: sudo usermod -aG docker $USER "
+            "(then re-login). See docs/infrastructure_audit.md"
+        )
+    return proc.returncode
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    from lib.coco_validate import validate_coco_file
+
+    errs = validate_coco_file(Path(args.coco_json), images_dir=args.images_dir)
+    if errs:
+        for e in errs:
+            log(f"FAIL: {e}")
+        return 1
+    log("validation OK")
+    return 0
 
 
 def _add_common_sam3_args(p: argparse.ArgumentParser) -> None:
@@ -805,7 +1140,12 @@ def _add_common_sam3_args(p: argparse.ArgumentParser) -> None:
         type=Path,
         default=Path("/srv/vythios/shared/comfy/output"),
     )
-    p.add_argument("--sam3-confidence", type=float, default=0.2)
+    p.add_argument(
+        "--sam3-confidence",
+        type=float,
+        default=0.15,
+        help="SAM3 confidence threshold (default 0.15; matches UI/presets)",
+    )
 
 
 def main() -> int:
@@ -823,6 +1163,25 @@ def main() -> int:
     p_coco.add_argument("--workflow", type=Path, default=DEFAULT_WORKFLOW)
     p_coco.add_argument("--angles", default=DEFAULT_ANGLES)
     p_coco.add_argument("--seed", type=int, default=1000)
+    p_coco.add_argument(
+        "--count-gate",
+        action="store_true",
+        help="Reject Qwen views whose SAM3 count delta vs seed exceeds --max-count-delta",
+    )
+    p_coco.add_argument(
+        "--max-count-delta",
+        type=int,
+        default=0,
+        help="Max |count(view)-count(seed)| to keep a view when --count-gate is set",
+    )
+    p_coco.add_argument(
+        "--gate-prompt",
+        default=None,
+        help=(
+            "Required with --count-gate: SAM3 prompt for seed/view counts "
+            "(single object). No default — must name what to count."
+        ),
+    )
     _add_common_sam3_args(p_coco)
     p_coco.set_defaults(func=cmd_coco)
 
@@ -840,10 +1199,21 @@ def main() -> int:
     p_label.add_argument(
         "--classes",
         default=None,
-        help="Comma-separated open-vocab classes (e.g. 'steel bar,rebar'). "
-        "If omitted, uses --source-coco ontology + PPE bridges.",
+        help="Comma-separated open-vocab classes (e.g. 'circular metal end,brick'). "
+        "Required unless --source-coco is set.",
     )
-    p_label.add_argument("--source-coco", type=Path, default=DEFAULT_COCO)
+    p_label.add_argument(
+        "--source-coco",
+        type=Path,
+        default=None,
+        help="Ontology/COCO JSON (required unless --classes is set)",
+    )
+    p_label.add_argument(
+        "--source",
+        default="real",
+        choices=["real", "qwen_augmented", "isaac_synthetic"],
+        help="Provenance tag written to run_meta.json",
+    )
     p_label.add_argument(
         "--no-complete-absence",
         action="store_true",
@@ -895,12 +1265,21 @@ def main() -> int:
     p_count.add_argument(
         "--preset",
         default=None,
-        help="Named preset from presets/count_presets.json (e.g. rebar_ends, brick_faces)",
+        help=(
+            "Optional recipe from presets/count_presets.json "
+            "(e.g. rebar_ends, brick_faces). Supplies --prompt and thresholds "
+            "unless those flags are set explicitly. No silent default preset."
+        ),
     )
     p_count.add_argument(
         "--prompt",
-        default="",
-        help="SAM3 text prompt (required unless --preset supplies it)",
+        action="append",
+        default=None,
+        help=(
+            "Object to count (repeatable: one --prompt = one object). "
+            "Synonyms of the same object: --prompt 'circular metal end | rebar end'. "
+            "Required unless --preset supplies a prompt."
+        ),
     )
     p_count.add_argument(
         "--label",
@@ -927,12 +1306,20 @@ def main() -> int:
     p_count.add_argument(
         "--extra-prompts",
         default="",
-        help="Comma-separated extra SAM3 prompts (merged with --prompt via NMS)",
+        help=(
+            "Comma-separated synonyms for a SINGLE --prompt "
+            "(mapped to '|' on that object line). "
+            "Error if used with multiple --prompt flags."
+        ),
     )
     p_count.add_argument(
         "--tile-grid",
         default="1x1",
-        help="Tiling grid WxH (e.g. 2x2). 1x1 disables tiling",
+        help=(
+            "Forced grid WxH when --no-auto-grid (e.g. 4x4). "
+            "With --auto-grid (default), ROI probe chooses the grid; "
+            "1x1 alone does NOT disable tiling — use --no-auto-grid --tile-grid 1x1"
+        ),
     )
     p_count.add_argument(
         "--tile-overlap",
@@ -1014,13 +1401,76 @@ def main() -> int:
             "distance in px (0 = off; helps fine grids not double-count seams)"
         ),
     )
+    p_count.add_argument(
+        "--two-stage",
+        action="store_true",
+        default=False,
+        help="Path B: localize ROI (roi_prompt) → crop/upscale → tiled count",
+    )
+    p_count.add_argument(
+        "--no-two-stage",
+        action="store_false",
+        dest="two_stage",
+        help="Disable two-stage ROI crop (default)",
+    )
+    p_count.add_argument(
+        "--roi-prompt",
+        default=None,
+        help=(
+            "Stage-1 ROI prompt (default: same as --prompt / preset). "
+            "Prefer instance cues over whole-bundle phrases."
+        ),
+    )
+    p_count.add_argument(
+        "--roi-confidence",
+        type=float,
+        default=0.15,
+        help="Stage-1 SAM3 confidence (default 0.15)",
+    )
     _add_common_sam3_args(p_count)
+    p_count.add_argument(
+        "--source",
+        default="real",
+        choices=["real", "qwen_augmented", "isaac_synthetic"],
+        help="Provenance tag written to run_meta.json",
+    )
     p_count.set_defaults(func=cmd_count)
 
-    p_rec = sub.add_parser("record", help="(Deferred) label frames from a recording")
-    p_rec.add_argument("--frames", type=Path, help="Directory of frames")
-    p_rec.add_argument("--classes", help="Comma-separated class names to label")
-    p_rec.set_defaults(func=cmd_record)
+    p_render = sub.add_parser(
+        "render",
+        help="Isaac NGC container smoke → COCO under ISAAC_DATA_ROOT",
+    )
+    p_render.add_argument(
+        "--isaac-data-root",
+        type=Path,
+        default=DEFAULT_ISAAC_DATA_ROOT,
+    )
+    p_render.add_argument(
+        "--smoke-script",
+        type=Path,
+        default=ISAAC_SMOKE_SH,
+    )
+    p_render.add_argument(
+        "--num-objects",
+        "--num-rebars",
+        dest="num_objects",
+        type=int,
+        default=3,
+        help="Instance count for Isaac smoke (1–50; --num-rebars is a legacy alias)",
+    )
+    p_render.add_argument(
+        "--category",
+        default="rebar",
+        help="Ontology category written into scene/COCO (default: rebar, first object)",
+    )
+    p_render.add_argument("--seed", type=int, default=42)
+    p_render.add_argument("--run-id", default=None)
+    p_render.set_defaults(func=cmd_render)
+
+    p_val = sub.add_parser("validate", help="Integrity-check a COCO instances.json")
+    p_val.add_argument("coco_json", type=Path)
+    p_val.add_argument("--images-dir", type=Path, default=None)
+    p_val.set_defaults(func=cmd_validate)
 
     args = ap.parse_args()
     return args.func(args)

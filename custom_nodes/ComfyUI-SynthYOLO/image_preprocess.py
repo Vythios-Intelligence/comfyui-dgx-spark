@@ -96,7 +96,7 @@ class ImageCLAHE:
 
 
 class ImageUnsharp:
-    """Mild unsharp mask to recover soft edges (e.g. rebar in DoF blur)."""
+    """Mild unsharp mask to recover soft edges (e.g. defocused metal/ends)."""
 
     @classmethod
     def INPUT_TYPES(cls):

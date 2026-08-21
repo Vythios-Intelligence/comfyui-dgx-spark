@@ -136,9 +136,13 @@ class SAM3TiledCount:
                 "text_prompts": (
                     "STRING",
                     {
-                        "default": "circular metal end",
+                        "default": "",
                         "multiline": True,
-                        "tooltip": "One prompt per line. Usually one line is enough.",
+                        "tooltip": (
+                            "Open-vocab prompt(s), one per line. Object-agnostic — "
+                            "set from a count preset or short phrase "
+                            "(e.g. rebar starter workflows use 'circular metal end')."
+                        ),
                     },
                 ),
                 "confidence_threshold": (
