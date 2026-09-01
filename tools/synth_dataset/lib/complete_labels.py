@@ -1,12 +1,20 @@
-"""Complete ontology co-labels for PPE-style datasets.
+"""Complete ontology co-labels driven by pluggable absence_rules.
 
-Rules (only when the class names exist in the local YOLO class list):
-  - Every no-helmet / helmet / vest / no-vest should have an overlapping person.
-  - Every person without an overlapping vest gets a no-vest torso box.
-Presence classes come from the detector; no-vest is inferred (no safe SAM3 bridge).
+SAM3 cannot detect negative / absence classes (e.g. no-vest). Rules come from
+bridge packs (``bridges/*.json`` → ``absence_rules``). With no rules, this is a no-op.
+
+Built-in geometric helpers:
+  - ensure_person_for: invent a person box from a head/gear detection
+  - infer_absence + box_from=torso_from_anchor: invent absence box on anchor torso
+  - infer_absence + box_from=copy_anchor: copy the anchor box as the absence class
 """
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from lib.synonyms import AbsenceRules, BridgePack
 
 
 def _cxcywh_to_xyxy(cx: float, cy: float, w: float, h: float) -> tuple[float, float, float, float]:
@@ -33,7 +41,6 @@ def _parse_detect_line(line: str) -> tuple[int, float, float, float, float] | No
     if len(parts) < 5:
         return None
     try:
-        # detect: cls cx cy w h  OR seg: cls x1 y1 ... → bbox from polygon
         cls_id = int(float(parts[0]))
         coords = [float(x) for x in parts[1:]]
         if len(coords) == 4:
@@ -59,7 +66,7 @@ def _person_from_head(cx: float, cy: float, w: float, h: float) -> tuple[float, 
     return ncx, ncy, nw, nh
 
 
-def _person_torso_cxcywh(cx: float, cy: float, w: float, h: float) -> tuple[float, float, float, float]:
+def _torso_from_anchor(cx: float, cy: float, w: float, h: float) -> tuple[float, float, float, float]:
     nh = max(0.02, h * 0.55)
     nw = max(0.02, min(1.0, w * 0.85))
     ncy = max(nh / 2.0, min(1.0 - nh / 2.0, cy - h * 0.12))
@@ -70,10 +77,29 @@ def _person_torso_cxcywh(cx: float, cy: float, w: float, h: float) -> tuple[floa
 def complete_absence_labels(
     lines: list[str],
     class_names: list[str],
+    rules: "AbsenceRules | BridgePack | None" = None,
     *,
-    iou_thr: float = 0.05,
+    iou_thr: float | None = None,
 ) -> list[str]:
-    """Return label lines with person / no-vest co-labels completed."""
+    """Apply pluggable absence rules. No-op when rules are empty / None.
+
+    ``rules`` may be an ``AbsenceRules`` instance or a ``BridgePack`` (uses
+    ``.absence``). Legacy call ``complete_absence_labels(lines, names)`` with
+    no rules is a no-op (object-agnostic default).
+    """
+    absence: AbsenceRules | None
+    if rules is None:
+        return [ln.strip() for ln in lines if ln.strip()]
+    # BridgePack duck-type
+    if hasattr(rules, "absence"):
+        absence = rules.absence  # type: ignore[assignment]
+    else:
+        absence = rules  # type: ignore[assignment]
+
+    if not absence.ensure_person_for and not absence.infer_absence:
+        return [ln.strip() for ln in lines if ln.strip()]
+
+    thr = float(iou_thr if iou_thr is not None else absence.iou_thr)
     name_to_id = {n: i for i, n in enumerate(class_names)}
     parsed: list[tuple[int, float, float, float, float]] = []
     for ln in lines:
@@ -88,32 +114,43 @@ def complete_absence_labels(
         return [(cx, cy, w, h) for c, cx, cy, w, h in parsed if c == cid]
 
     out = [ln.strip() for ln in lines if ln.strip()]
-    person_list = boxes_of("person")
-    vest_xyxy = [_cxcywh_to_xyxy(*b) for b in boxes_of("vest")]
-    no_vest_xyxy = [_cxcywh_to_xyxy(*b) for b in boxes_of("no-vest")]
+    person_name = absence.person_class
+    person_list = boxes_of(person_name)
 
-    if "person" in name_to_id:
-        pid = name_to_id["person"]
-        for pname in ("no-helmet", "helmet", "vest", "no-vest"):
+    if person_name in name_to_id and absence.ensure_person_for:
+        pid = name_to_id[person_name]
+        for pname in absence.ensure_person_for:
             for cx, cy, w, h in boxes_of(pname):
                 xyxy = _cxcywh_to_xyxy(cx, cy, w, h)
                 has_person = any(
-                    _iou_xyxy(xyxy, _cxcywh_to_xyxy(*pb)) >= iou_thr for pb in person_list
+                    _iou_xyxy(xyxy, _cxcywh_to_xyxy(*pb)) >= thr for pb in person_list
                 )
                 if not has_person:
                     ncx, ncy, nw, nh = _person_from_head(cx, cy, w, h)
                     out.append(f"{pid} {ncx:.6f} {ncy:.6f} {nw:.6f} {nh:.6f}")
                     person_list.append((ncx, ncy, nw, nh))
 
-    if "person" in name_to_id and "no-vest" in name_to_id:
-        nvid = name_to_id["no-vest"]
-        for cx, cy, w, h in person_list:
-            p_xyxy = _cxcywh_to_xyxy(cx, cy, w, h)
-            has_vest = any(_iou_xyxy(p_xyxy, v) >= iou_thr for v in vest_xyxy)
-            already = any(_iou_xyxy(p_xyxy, nv) >= iou_thr for nv in no_vest_xyxy)
-            if not has_vest and not already:
-                tcx, tcy, tw, th = _person_torso_cxcywh(cx, cy, w, h)
-                out.append(f"{nvid} {tcx:.6f} {tcy:.6f} {tw:.6f} {th:.6f}")
-                no_vest_xyxy.append(_cxcywh_to_xyxy(tcx, tcy, tw, th))
+    for rule in absence.infer_absence:
+        if rule.anchor not in name_to_id or rule.absence not in name_to_id:
+            continue
+        if rule.presence not in name_to_id:
+            continue
+        abs_id = name_to_id[rule.absence]
+        presence_xyxy = [_cxcywh_to_xyxy(*b) for b in boxes_of(rule.presence)]
+        absence_xyxy = [_cxcywh_to_xyxy(*b) for b in boxes_of(rule.absence)]
+        # Refresh anchor list after ensure_person (person_list may have grown)
+        anchors = person_list if rule.anchor == person_name else boxes_of(rule.anchor)
+        for cx, cy, w, h in anchors:
+            a_xyxy = _cxcywh_to_xyxy(cx, cy, w, h)
+            has_presence = any(_iou_xyxy(a_xyxy, v) >= thr for v in presence_xyxy)
+            already = any(_iou_xyxy(a_xyxy, nv) >= thr for nv in absence_xyxy)
+            if has_presence or already:
+                continue
+            if rule.box_from == "copy_anchor":
+                tcx, tcy, tw, th = cx, cy, w, h
+            else:
+                tcx, tcy, tw, th = _torso_from_anchor(cx, cy, w, h)
+            out.append(f"{abs_id} {tcx:.6f} {tcy:.6f} {tw:.6f} {th:.6f}")
+            absence_xyxy.append(_cxcywh_to_xyxy(tcx, tcy, tw, th))
 
     return out

@@ -1,0 +1,12 @@
+{
+  "_meta": {
+    "description": "Optional rebar-ends bridge pack. Empirically SAM3 responds to 'circular metal end'; ontology aliases on construction_rebar.json also work without this pack.",
+    "usage": "--bridges rebar_ends  OR  ontology aliases alone with identity"
+  },
+  "bridges": {
+    "rebar": "circular metal end",
+    "steel bar": "circular metal end",
+    "rebar end": "circular metal end",
+    "rebar_end": "circular metal end"
+  }
+}

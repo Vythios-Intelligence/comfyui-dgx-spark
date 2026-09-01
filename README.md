@@ -6,6 +6,8 @@ Docker container for running [ComfyUI](https://github.com/Comfy-Org/ComfyUI) wit
 
 > **Which workflows can I run?** See [WORKFLOWS.md](WORKFLOWS.md) — every provisioned workflow, what it is for, the profile that installs it, and how long it takes.
 
+> **Synthetic dataset / labeling?** See sibling [synth_annotations pipeline doc](../synth_annotations/docs/pipeline-generation-labeling.md) (storage map + roles) and [tools/synth_dataset/README.md](tools/synth_dataset/README.md) (CLI).
+
 ## About
 
 **Disclaimer:** this is a strongly opinionated setup for a shared DGX Spark host. Adapted from [dr-vij/DomfyUI-DGX-Spark-Docker-opinionated](https://github.com/dr-vij/DomfyUI-DGX-Spark-Docker-opinionated).
@@ -191,6 +193,23 @@ First `docker compose up` can take a while (venv / torch / deps) before the UI r
 ```bash
 docker compose down
 ```
+
+## Synthetic dataset and labeling
+
+This checkout runs ComfyUI for **Qwen multiangle** generation and **SAM3** open-vocab labeling on DGX Spark. Staging COCO lives under the shared data root — not in git.
+
+| Layer | Default path |
+| --- | --- |
+| This repo (code, nodes, CLI) | checkout root |
+| Persistent Comfy data (`COMFY_DATA_ROOT`) | `/srv/vythios/shared/comfy` (`input/`, `output/synth_runs/`, `models/`, `user/workflows/`) |
+| Isaac GT / inventory `count_gt` (sibling) | `/srv/vythios/shared/projects/gomez/isaac` + `/srv/vythios/shared/isaac` |
+| Shared COCO contract | `/srv/vythios/shared/projects/gomez/synth_annotations` |
+
+Primary CLI modes: `coco` (multiangle + label), `label`, `validate`, `render` (Isaac handoff). Synthetic inventory **ground truth** (RGB + masks + `count_gt`) comes from the sibling Isaac project.
+
+- Pipeline / storage map: [../synth_annotations/docs/pipeline-generation-labeling.md](../synth_annotations/docs/pipeline-generation-labeling.md)
+- Operator CLI guide: [tools/synth_dataset/README.md](tools/synth_dataset/README.md)
+- Model profiles: [WORKFLOWS.md](WORKFLOWS.md)
 
 ## Custom Nodes Management
 

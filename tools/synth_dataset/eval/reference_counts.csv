@@ -1,5 +1,0 @@
-image,class,reference_count,source
-# Optional only. Leave empty for normal inventory use.
-# reference_count = number known from packing list / prior inventory / etc. — NOT a request to hand-count.
-# Example:
-# rebar_two_bundles.png,circular metal end,120,packing_list

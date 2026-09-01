@@ -16,12 +16,9 @@ REPO_WF="${SCRIPT_DIR}/workflows"
 COMFY_WF="${COMFY_WORKFLOWS_DIR:-/srv/vythios/shared/comfy/user/default/workflows}"
 
 FILES=(
-  sam3_count.json
-  sam3_count_tiled.json
-  sam3_count_twostage.json
-  sam3_count_native_experimental.json
   sam3_label.json
   multiangle_qwen_edit_2511.json
+  equirect_pano_v1.json
 )
 
 usage() {

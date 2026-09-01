@@ -1,0 +1,27 @@
+{
+  "_meta": {
+    "description": "Optional PPE bridge pack. SAM3 cannot detect negative labels (no-vest); those are completed via absence_rules when --complete-absence is set.",
+    "usage": "--bridges ppe --complete-absence"
+  },
+  "root_ignore": ["construction-safety"],
+  "bridges": {
+    "helmet": "hard hat",
+    "no-helmet": "bare head",
+    "vest": "safety vest",
+    "person": "person"
+  },
+  "skip_sam3": ["no-vest"],
+  "absence_rules": {
+    "iou_thr": 0.05,
+    "person_class": "person",
+    "ensure_person_for": ["no-helmet", "helmet", "vest", "no-vest"],
+    "infer_absence": [
+      {
+        "anchor": "person",
+        "presence": "vest",
+        "absence": "no-vest",
+        "box_from": "torso_from_anchor"
+      }
+    ]
+  }
+}
