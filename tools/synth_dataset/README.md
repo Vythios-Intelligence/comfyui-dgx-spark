@@ -22,8 +22,8 @@ Architecture and storage map (repo vs data roots):
 Put images and run outputs under `$COMFY_DATA_ROOT` (or Isaac), **not** under this repository.
 
 **Runtime workflows:** edit / load / test only from shared  
-`/srv/vythios/shared/comfy/user/default/workflows/`.  
-Optional git snapshot: `./tools/synth_dataset/sync_workflows.sh pull` (see `workflows/` — not runtime).
+`/srv/vythios/shared/comfy/user/default/workflows/` (not stored in this git repo).  
+Check: `./tools/synth_dataset/sync_workflows.sh status`
 
 **Shared COCO contract:** `/srv/vythios/shared/projects/gomez/synth_annotations/`  
 Layout SoT = Roboflow-style `_annotations.coco.json`.
@@ -41,11 +41,11 @@ uv run --project /srv/vythios/shared/projects/gomez/synth_annotations \
 tools/synth_dataset/
   run_multiangle_coco.py      # CLI: coco | label | masks | validate | render
   sam3_annotate_comfy.py      # ComfyUI-SAM3-DGX-Spark → YOLO / masks
-  sync_workflows.sh           # pull / push / status vs shared workflows
+  sync_workflows.sh           # status / list shared runtime workflows
   ontologies/                 # construction_ppe.json, construction_rebar.json
   lib/                        # bridges loader, absence completion, COCO helpers
   bridges/                    # optional domain packs (ppe, rebar_ends, …)
-  workflows/                  # optional git snapshot — not runtime
+  workflows/README.md         # points at shared runtime (no JSON in git)
   CLI.md                      # detailed CLI reference
 ```
 

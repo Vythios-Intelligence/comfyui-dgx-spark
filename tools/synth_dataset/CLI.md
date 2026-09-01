@@ -67,11 +67,10 @@ cd /srv/vythios/shared/projects/gomez/comfyui-dgx-spark
 
 | Constant | Path |
 |---|---|
-| Runtime workflows | `/srv/vythios/shared/comfy/user/default/workflows/` |
+| Runtime workflows | `/srv/vythios/shared/comfy/user/default/workflows/` (not in git) |
 | Comfy input | `/srv/vythios/shared/comfy/input` |
 | Output runs (`synth_runs`) | `/srv/vythios/shared/comfy/output/synth_runs` |
 | Isaac data (`ISAAC_DATA_ROOT`) | `/srv/vythios/shared/isaac` |
-| Repo workflow snapshot (not runtime) | `tools/synth_dataset/workflows/` |
 | COCO ontology | **Required** `--source-coco` (no silent default); recipes in `ontologies/` |
 | Bridge packs | `tools/synth_dataset/bridges/` via `--bridges` (optional) |
 
@@ -156,7 +155,7 @@ See `/srv/vythios/shared/projects/gomez/isaac/README.md`.
 | `sam3_label.json` | SAM3 → YOLO labeling |
 | `equirect_pano_v1.json` | Equirect 360 for Isaac env generation |
 
-Sync snapshot ↔ shared: `./tools/synth_dataset/sync_workflows.sh {pull|push|status}`.
+Sync / check shared only: `./tools/synth_dataset/sync_workflows.sh status` (workflows are not in git).
 
 ---
 

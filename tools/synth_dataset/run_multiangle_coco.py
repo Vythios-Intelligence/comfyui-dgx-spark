@@ -16,8 +16,8 @@ Isaac runs under:
 
 Runtime workflows (always):
   /srv/vythios/shared/comfy/user/default/workflows/
-Edit / load / test only from shared. Optional snapshot to git:
-  ./tools/synth_dataset/sync_workflows.sh pull
+Edit / load / test only from shared (not stored in this git repo).
+  ./tools/synth_dataset/sync_workflows.sh status
 
 Does NOT merge into the source train split.
 """

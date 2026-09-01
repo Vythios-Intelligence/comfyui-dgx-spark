@@ -1,26 +1,14 @@
-# Workflow snapshots (optional git)
+# ComfyUI workflows — shared runtime only
 
-**Runtime source of truth (always use this):**
+**Do not store workflow JSON in this git repo.**
+
+Runtime source of truth (edit / load / test only here):
 
 ```text
 /srv/vythios/shared/comfy/user/default/workflows/
 ```
 
-Edit, load, and test workflows **only from shared**. CLI `coco` / `label` / `masks` / `render` also read from shared.
-
-This directory is an optional **git snapshot**, not what ComfyUI or the CLI use at runtime.
-
-```bash
-# After editing in Comfy UI / shared — optional backup into git:
-./tools/synth_dataset/sync_workflows.sh pull
-
-# Seed/recover shared from a git snapshot:
-./tools/synth_dataset/sync_workflows.sh push
-
-./tools/synth_dataset/sync_workflows.sh status
-```
-
-Whitelisted names:
+Expected synth-related names:
 
 | File | Role |
 |------|------|
@@ -28,4 +16,9 @@ Whitelisted names:
 | `multiangle_qwen_edit_2511.json` | Qwen multiangle synth |
 | `equirect_pano_v1.json` | Equirect 360 for Isaac env generation |
 
-`archive/` = historical only.
+```bash
+./tools/synth_dataset/sync_workflows.sh status
+./tools/synth_dataset/sync_workflows.sh list
+```
+
+CLI modes (`coco` / `label` / …) always read from that shared path.
