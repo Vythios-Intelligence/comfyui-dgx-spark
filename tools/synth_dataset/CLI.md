@@ -86,7 +86,7 @@ cd /srv/vythios/shared/projects/gomez/comfyui-dgx-spark
 | `render` | Handoff to Isaac `run_smoke.sh` → `$ISAAC_DATA_ROOT` | shell |
 | `masks` | SAM3 mask overlay (no YOLO/COCO) | inline API |
 
-**UI-first (no CLI):** label 1 img → `sam3_label`; export/validate → `ComfyUI-SynthCOCO` nodes.
+**UI-first (no CLI):** label 1 img → `sam3_label`; export/validate/audit → `synth_annotations` CLI (no `ComfyUI-SynthCOCO` pack in `custom_nodes/`).
 
 ---
 
@@ -164,3 +164,23 @@ Sync / check shared only: `./tools/synth_dataset/sync_workflows.sh status` (work
 - Label / masks / coco read curated views from `synth_runs/<id>/images/` via `[output]`. Only external seeds stage under `input/seeds/`.
 - Ontologies under `ontologies/`; bridge packs under `bridges/`.
 - Staging never merges into train.
+
+
+## audit
+
+Count class × COCO-S/M/L (and relative size) coverage. Python is the judge; `merge_train` is always false.
+
+```bash
+./venv/bin/python tools/synth_dataset/run_multiangle_coco.py audit <dataset_or_annotations_path>
+# same via: uv run --project /srv/vythios/shared/projects/gomez/synth_annotations synth-annotations audit <path>
+```
+
+## balance
+
+`audit` → `plan_balance` → write manifest under `synth_runs/<id>/`. **Default `--dry-run` (no GPU).** Never promote.
+
+```bash
+./venv/bin/python tools/synth_dataset/run_multiangle_coco.py balance <dataset_path> \
+  --source-coco tools/synth_dataset/ontologies/construction_rebar.json
+# optional: --execute --max-iteraciones 3
+```

@@ -58,7 +58,7 @@ tools/synth_dataset/
 | Generate multiangle (1 seed) | UI `multiangle_qwen_edit_2511` or CLI `coco` |
 | Label 1 image | UI `sam3_label` + `SaveYOLOLabels` |
 | Label after gen (batch) | CLI `label` on `synth_runs/<id>/images/` (loads via `[output]`) |
-| Export / validate COCO | **Export / Validate Roboflow COCO** (`ComfyUI-SynthCOCO`) |
+| Export / validate COCO | `synth_annotations` CLI / Python (`normalize-*`, `validate`, `audit`) — **not** a ComfyUI-SynthCOCO custom node (pack is not in `custom_nodes/`) |
 | Batch / multiangle + label / Isaac | CLI `run_multiangle_coco.py` |
 
 **Staging:** seeds → `input/seeds/` (CLI); curated views stay under `output/synth_runs/<id>/`. Label/masks read those with LoadImage `… [output]` — they do **not** re-copy into flat `input/`. UI LoadImage only lists top-level `input/` files; for batch post-gen labeling prefer the CLI. Step-by-step UI: [pipeline doc](../../../synth_annotations/docs/pipeline-generation-labeling.md) § UI.
@@ -70,7 +70,7 @@ Primary modes: **`coco`**, **`label`**, **`validate`**, **`render`**. `masks` is
 ## Prerequisites
 
 1. `.env` must **not** blacklist `ComfyUI-SAM3-DGX-Spark` (upstream `ComfyUI-SAM3` may stay blacklisted).
-2. Custom nodes: `ComfyUI-SAM3-DGX-Spark`, `ComfyUI-SynthYOLO`, `ComfyUI-SynthCOCO`, `ComfyUI-qwenmultiangle`.
+2. Custom nodes present for labeling/views: `ComfyUI-SAM3-DGX-Spark`, `ComfyUI-SynthYOLO`, `ComfyUI-qwenmultiangle`. **There is no `ComfyUI-SynthCOCO` pack in `custom_nodes/`** — COCO contract lives in `synth_annotations`.
 3. Restart after env/node changes: `docker compose down && docker compose up -d` (mounts `synth_annotations` RO).
 4. SAM3 weights: `$COMFY_DATA_ROOT/models/sam3/sam3.safetensors` (HF `apozz/sam3-safetensors` on first run).
 
@@ -216,5 +216,23 @@ See `/srv/vythios/shared/projects/gomez/isaac/README.md`.
 - Labeling: **ComfyUI-SAM3-DGX-Spark** (`SAM3Grounding`) + `SaveYOLOLabels`.
 - Weights: `$COMFY_DATA_ROOT/models/sam3/sam3.safetensors` (not Comfy-Org `sam3.1_multiplex_*`).
 - If Qwen yields black images after enabling a SAM3 node, re-check blacklist / restart.
-- COCO export/validate SoT: `synth_annotations`; UI via `ComfyUI-SynthCOCO`.
+- COCO export/validate/audit SoT: `synth_annotations` (CLI). No `ComfyUI-SynthCOCO` custom node in this checkout.
 - **No `promote` in this CLI yet** — staging never merges into train.
+
+
+## Balance (class × bbox size)
+
+Staging-only loop: audit coverage → plan engines → dry-run by default (no GPU) → optional `--execute` staging under `$COMFY_DATA_ROOT/output/synth_runs/<id>/`. **Never promote/merge into train.**
+
+```bash
+# Audit only
+./venv/bin/python tools/synth_dataset/run_multiangle_coco.py audit \
+  /srv/vythios/shared/isaac/output/clients/patio/iter10/train
+
+# Plan + manifest (default dry-run, no GPU)
+./venv/bin/python tools/synth_dataset/run_multiangle_coco.py balance \
+  /srv/vythios/shared/isaac/output/clients/patio/iter10/train \
+  --source-coco tools/synth_dataset/ontologies/construction_rebar.json
+```
+
+Routing (see `plan_balance.py`): brick/M + USD → Isaac `cctv_high`; COCO-S fills → Isaac `cctv_far` (not Qwen yaw); Qwen multiangle is appearance-only and does **not** move bbox scale.

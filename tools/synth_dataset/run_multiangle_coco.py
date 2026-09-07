@@ -8,6 +8,7 @@ Modes:
   render   — Isaac NGC smoke (docker) → COCO under ISAAC_DATA_ROOT
   validate — integrity-check a COCO instances.json
   audit    — class × bbox-size coverage gaps via synth_annotations (staging only)
+  balance  — audit → plan → dry-run (default) or execute staging loop (never promote)
 
 Uses ComfyUI-SAM3-DGX-Spark (SAM3Grounding + SaveYOLOLabels).
 Staging only under:
@@ -661,6 +662,136 @@ def cmd_render(args: argparse.Namespace) -> int:
 
 
 
+
+def cmd_balance(args: argparse.Namespace) -> int:
+    """Audit → plan_balance → dry-run manifest (default) or execute staging loop.
+
+    Never promotes/merges into train. Default is --dry-run (no GPU).
+    """
+    sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
+    if str(sa_src) not in sys.path:
+        sys.path.insert(0, str(sa_src))
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+
+    try:
+        from synth_annotations.audit import audit_path
+    except ImportError as exc:
+        log(f"FAIL: cannot import synth_annotations.audit: {exc}")
+        return 1
+    try:
+        from plan_balance import plan_balance
+    except ImportError as exc:
+        log(f"FAIL: cannot import plan_balance: {exc}")
+        return 1
+
+    execute = bool(getattr(args, "execute", False))
+    dry_run = not execute
+    max_iter = int(getattr(args, "max_iteraciones", 3) or 3)
+    out_root = Path(getattr(args, "out_root", None) or DEFAULT_OUT_ROOT)
+    run_id = args.run_id or f"balance_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
+    run_dir = out_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    usd_available = {"brick": "brick_standard"}
+    if getattr(args, "usd", None):
+        # format: class=asset_id,class2=asset2
+        for part in str(args.usd).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "=" in part:
+                k, v = part.split("=", 1)
+                usd_available[k.strip()] = v.strip()
+            else:
+                usd_available[part] = f"{part}_standard"
+
+    seed_images_available: set[str] = set()
+    if getattr(args, "seed_classes", None):
+        seed_images_available = {s.strip() for s in str(args.seed_classes).split(",") if s.strip()}
+
+    iterations = []
+    verdict = "FAIL"
+    plan = None
+    report = None
+
+    for i in range(1, max_iter + 1):
+        try:
+            report = audit_path(
+                Path(args.path),
+                coco_size_threshold=args.coco_size_threshold,
+                rel_size_threshold=args.rel_size_threshold,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log(f"FAIL: audit error on iter {i}: {exc}")
+            return 1
+
+        plan = plan_balance(
+            report,
+            usd_available=usd_available,
+            seed_images_available=seed_images_available,
+            dry_run=dry_run,
+        )
+        iter_rec = {
+            "iteracion": i,
+            "audit": report,
+            "plan": plan,
+            "executed": False,
+        }
+        iterations.append(iter_rec)
+
+        audit_path_out = run_dir / f"audit_iter{i}.json"
+        plan_path_out = run_dir / f"plan_iter{i}.json"
+        audit_path_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        plan_path_out.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+        log(f"iter {i}: wrote {audit_path_out} and {plan_path_out}")
+
+        verdict = report.get("verdict") or "FAIL"
+        if verdict == "PASS":
+            log(f"iter {i}: PASS — stopping")
+            break
+
+        if dry_run:
+            log(f"iter {i}: dry-run — not calling GPU/Comfy/Isaac; circuit stop after plan")
+            break
+
+        # --execute: staging hooks only; do not promote. GPU engines left as structured stubs
+        # to avoid Comfy+Isaac mutex collisions from this CLI without explicit ops.
+        log(
+            f"iter {i}: --execute requested but generation engines are not auto-launched "
+            f"from balance yet; wrote plan for manual/engine follow-up. Stopping to avoid "
+            f"unsupervised GPU."
+        )
+        iter_rec["executed"] = False
+        iter_rec["execute_note"] = (
+            "Plan written; auto GPU generation not invoked from balance "
+            "(use Isaac/Comfy CLIs per action). Never promote."
+        )
+        break
+
+    manifest = {
+        "run_id": run_id,
+        "run_dir": str(run_dir),
+        "mode": "balance",
+        "dry_run": dry_run,
+        "execute": execute,
+        "max_iteraciones": max_iter,
+        "source_coco": str(args.source_coco),
+        "path": str(args.path),
+        "merge_train": False,
+        "promote": False,
+        "verdict": verdict,
+        "iterations": iterations,
+        "final_plan": plan,
+        "final_audit": report,
+    }
+    man_path = run_dir / "balance_manifest.json"
+    man_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    log(f"wrote manifest {man_path}")
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     """Class × bbox-size audit via synth_annotations (no GPU)."""
     sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
@@ -907,6 +1038,48 @@ def main() -> int:
     )
     p_audit.set_defaults(func=cmd_audit)
 
+    p_bal = sub.add_parser(
+        "balance",
+        help="Audit → plan size gaps; dry-run by default (never promote)",
+    )
+    p_bal.add_argument(
+        "path",
+        type=Path,
+        help="Dataset to audit (Roboflow/Isaac/COCO path)",
+    )
+    p_bal.add_argument(
+        "--source-coco",
+        type=Path,
+        required=True,
+        help="Ontology/COCO JSON (required)",
+    )
+    p_bal.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=True,
+        help="Write manifest+plan only; no GPU (default)",
+    )
+    p_bal.add_argument(
+        "--execute",
+        action="store_true",
+        help="Attempt staging generation loop (still never promote)",
+    )
+    p_bal.add_argument("--max-iteraciones", type=int, default=3)
+    p_bal.add_argument("--coco-size-threshold", type=int, default=8)
+    p_bal.add_argument("--rel-size-threshold", type=int, default=0)
+    p_bal.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
+    p_bal.add_argument("--run-id", default=None)
+    p_bal.add_argument(
+        "--usd",
+        default=None,
+        help="Optional class=usd_id pairs (comma-separated). Default includes brick=brick_standard",
+    )
+    p_bal.add_argument(
+        "--seed-classes",
+        default=None,
+        help="Comma-separated classes with real seed images for Qwen appearance fills",
+    )
+    p_bal.set_defaults(func=cmd_balance)
 
     args = ap.parse_args()
     return args.func(args)
