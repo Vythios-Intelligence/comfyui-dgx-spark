@@ -7,6 +7,7 @@ Modes:
   masks    — image(s) → SAM3 masks overlay only (no YOLO/COCO)
   render   — Isaac NGC smoke (docker) → COCO under ISAAC_DATA_ROOT
   validate — integrity-check a COCO instances.json
+  audit    — class × bbox-size coverage gaps via synth_annotations (staging only)
 
 Uses ComfyUI-SAM3-DGX-Spark (SAM3Grounding + SaveYOLOLabels).
 Staging only under:
@@ -659,6 +660,30 @@ def cmd_render(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    """Class × bbox-size audit via synth_annotations (no GPU)."""
+    sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
+    if str(sa_src) not in sys.path:
+        sys.path.insert(0, str(sa_src))
+    try:
+        from synth_annotations.audit import audit_path
+    except ImportError as exc:
+        log(f"FAIL: cannot import synth_annotations.audit: {exc}")
+        return 1
+    try:
+        report = audit_path(
+            Path(args.path),
+            coco_size_threshold=args.coco_size_threshold,
+            rel_size_threshold=args.rel_size_threshold,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"FAIL: audit error: {exc}")
+        return 1
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     from lib.coco_validate import validate_coco_file
 
@@ -858,6 +883,30 @@ def main() -> int:
     p_val.add_argument("coco_json", type=Path)
     p_val.add_argument("--images-dir", type=Path, default=None)
     p_val.set_defaults(func=cmd_validate)
+
+    p_audit = sub.add_parser(
+        "audit",
+        help="Count class × bbox-size coverage; report gaps (staging only, no GPU)",
+    )
+    p_audit.add_argument(
+        "path",
+        type=Path,
+        help="Roboflow dir, Isaac train dir, or COCO/_annotations.json",
+    )
+    p_audit.add_argument(
+        "--coco-size-threshold",
+        type=int,
+        default=8,
+        help="Min count per class×COCO-S/M/L bin (default: 8)",
+    )
+    p_audit.add_argument(
+        "--rel-size-threshold",
+        type=int,
+        default=0,
+        help="Min count per class×rel bin; 0 disables rel gaps (default: 0)",
+    )
+    p_audit.set_defaults(func=cmd_audit)
+
 
     args = ap.parse_args()
     return args.func(args)
