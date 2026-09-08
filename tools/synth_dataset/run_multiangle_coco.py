@@ -2,13 +2,14 @@
 """Smoke pipeline for ComfyUI SAM3 staging (YOLO → COCO + viz) + Isaac render hook.
 
 Modes:
-  coco     — 1 image → N Qwen multiangle views → SAM3 → YOLO → COCO
-  label    — image(s) → SAM3 only → YOLO → COCO (+ visualizations)
-  masks    — image(s) → SAM3 masks overlay only (no YOLO/COCO)
-  render   — Isaac NGC smoke (docker) → COCO under ISAAC_DATA_ROOT
-  validate — integrity-check a COCO instances.json
-  audit    — class × bbox-size coverage gaps via synth_annotations (staging only)
-  balance  — audit → plan → dry-run (default) or execute staging loop (never promote)
+  coco          — 1 image → N Qwen multiangle views → SAM3 → YOLO → COCO
+  label         — image(s) → SAM3 only → YOLO → COCO (+ visualizations)
+  masks         — image(s) → SAM3 masks overlay only (no YOLO/COCO)
+  render        — Isaac NGC smoke (docker) → COCO under ISAAC_DATA_ROOT
+  validate      — integrity-check a COCO instances.json
+  audit         — class × bbox-size coverage gaps via synth_annotations (staging only)
+  compare-audit — dry-union train + staging; gate deltas (never writes train/raw)
+  balance       — audit → plan → dry-run (default) or execute staging loop (never promote)
 
 Uses ComfyUI-SAM3-DGX-Spark (SAM3Grounding + SaveYOLOLabels).
 Staging only under:
@@ -721,6 +722,8 @@ def cmd_balance(args: argparse.Namespace) -> int:
                 Path(args.path),
                 coco_size_threshold=args.coco_size_threshold,
                 rel_size_threshold=args.rel_size_threshold,
+                class_balance_ratio=getattr(args, "class_balance_ratio", 0.5),
+                **_balance_kw(args),
             )
         except Exception as exc:  # noqa: BLE001
             log(f"FAIL: audit error on iter {i}: {exc}")
@@ -792,27 +795,92 @@ def cmd_balance(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_balance_flags(parser: argparse.ArgumentParser) -> None:
+    sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
+    if str(sa_src) not in sys.path:
+        sys.path.insert(0, str(sa_src))
+    from synth_annotations.balance import add_balance_argparse
+
+    add_balance_argparse(parser)
+
+
+def _balance_kw(args: argparse.Namespace) -> dict:
+    sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
+    if str(sa_src) not in sys.path:
+        sys.path.insert(0, str(sa_src))
+    from synth_annotations.balance import balance_kwargs_from_ns
+
+    return balance_kwargs_from_ns(args)
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     """Class × bbox-size audit via synth_annotations (no GPU)."""
+    from workspace_paths import assert_not_shared_datasets
+
     sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
     if str(sa_src) not in sys.path:
         sys.path.insert(0, str(sa_src))
     try:
-        from synth_annotations.audit import audit_path
+        from synth_annotations.audit import audit_path, format_distribution_table
     except ImportError as exc:
         log(f"FAIL: cannot import synth_annotations.audit: {exc}")
         return 1
     try:
+        assert_not_shared_datasets(args.path, what="path")
         report = audit_path(
             Path(args.path),
             coco_size_threshold=args.coco_size_threshold,
             rel_size_threshold=args.rel_size_threshold,
+            class_balance_ratio=getattr(args, "class_balance_ratio", 0.5),
+            **_balance_kw(args),
         )
     except Exception as exc:  # noqa: BLE001
         log(f"FAIL: audit error: {exc}")
         return 1
+    print(format_distribution_table(report), file=sys.stderr)
     print(json.dumps(report, indent=2))
     return 0
+
+
+def cmd_compare_audit(args: argparse.Namespace) -> int:
+    """Dry-union train vs staging coco/; never writes train or raw/."""
+    from workspace_paths import assert_not_shared_datasets
+
+    sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
+    if str(sa_src) not in sys.path:
+        sys.path.insert(0, str(sa_src))
+    try:
+        from synth_annotations.compare_audit import compare_audit_paths
+    except ImportError as exc:
+        log(f"FAIL: cannot import synth_annotations.compare_audit: {exc}")
+        return 1
+    try:
+        assert_not_shared_datasets(args.train, what="train")
+        for i, p in enumerate(args.staging):
+            assert_not_shared_datasets(p, what=f"staging[{i}]")
+        if args.out is not None:
+            assert_not_shared_datasets(args.out, what="--out")
+        report = compare_audit_paths(
+            Path(args.train),
+            [Path(p) for p in args.staging],
+            coco_size_threshold=args.coco_size_threshold,
+            rel_size_threshold=args.rel_size_threshold,
+            ignore_classes=args.ignore_class or None,
+            targets=args.target or None,
+            collateral_max=args.collateral_max,
+            target_overshoot=args.target_overshoot,
+            class_balance_ratio=getattr(args, "class_balance_ratio", 0.5),
+            **_balance_kw(args),
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(f"FAIL: compare-audit error: {exc}")
+        return 1
+    text = json.dumps(report, indent=2)
+    print(text)
+    if args.out is not None:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+    return 0 if report.get("ok") else 1
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -1036,7 +1104,51 @@ def main() -> int:
         default=0,
         help="Min count per class×rel bin; 0 disables rel gaps (default: 0)",
     )
+    p_audit.add_argument(
+        "--class-balance-ratio",
+        type=float,
+        default=0.5,
+        help="Presence floor vs median of variable classes (0 disables).",
+    )
+    _add_balance_flags(p_audit)
     p_audit.set_defaults(func=cmd_audit)
+
+    p_cmp = sub.add_parser(
+        "compare-audit",
+        help="Dry-union train + staging COCO; gate coverage (never writes train/raw)",
+    )
+    p_cmp.add_argument("train", type=Path, help="Sandbox train split or annotations JSON")
+    p_cmp.add_argument(
+        "staging",
+        nargs="+",
+        type=Path,
+        help="Staging coco/ under data/synth_runs (repeatable)",
+    )
+    p_cmp.add_argument(
+        "--target",
+        action="append",
+        default=[],
+        help="Target cell clase:S|M|L|all (repeatable). Default: coco_size + class_images gaps.",
+    )
+    p_cmp.add_argument("--coco-size-threshold", type=int, default=8)
+    p_cmp.add_argument("--rel-size-threshold", type=int, default=0)
+    p_cmp.add_argument("--ignore-class", action="append", default=[])
+    p_cmp.add_argument("--collateral-max", type=int, default=8)
+    p_cmp.add_argument(
+        "--target-overshoot",
+        type=int,
+        default=32,
+        help="Max boxes (or images for :all) in a target cell above the threshold (default 32). Negative disables.",
+    )
+    p_cmp.add_argument(
+        "--class-balance-ratio",
+        type=float,
+        default=0.5,
+        help="Presence floor vs median of variable classes (0 disables).",
+    )
+    _add_balance_flags(p_cmp)
+    p_cmp.add_argument("--out", type=Path, default=None)
+    p_cmp.set_defaults(func=cmd_compare_audit)
 
     p_bal = sub.add_parser(
         "balance",
@@ -1067,6 +1179,13 @@ def main() -> int:
     p_bal.add_argument("--max-iteraciones", type=int, default=3)
     p_bal.add_argument("--coco-size-threshold", type=int, default=8)
     p_bal.add_argument("--rel-size-threshold", type=int, default=0)
+    p_bal.add_argument(
+        "--class-balance-ratio",
+        type=float,
+        default=0.5,
+        help="Presence floor vs median of variable classes (0 disables).",
+    )
+    _add_balance_flags(p_bal)
     p_bal.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
     p_bal.add_argument("--run-id", default=None)
     p_bal.add_argument(

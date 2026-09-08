@@ -1,0 +1,253 @@
+{
+  "images": [
+    {
+      "id": 1,
+      "file_name": "t1.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 2,
+      "file_name": "t2.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 3,
+      "file_name": "t3.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 4,
+      "file_name": "t4.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 5,
+      "file_name": "t5.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 6,
+      "file_name": "t6.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 7,
+      "file_name": "t7.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 8,
+      "file_name": "t8.jpg",
+      "width": 200,
+      "height": 200
+    }
+  ],
+  "categories": [
+    {
+      "id": 0,
+      "name": "construction-safety",
+      "supercategory": "none"
+    },
+    {
+      "id": 1,
+      "name": "person",
+      "supercategory": "ppe"
+    },
+    {
+      "id": 2,
+      "name": "helmet",
+      "supercategory": "ppe"
+    }
+  ],
+  "annotations": [
+    {
+      "id": 1,
+      "image_id": 1,
+      "category_id": 1,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 2,
+      "image_id": 2,
+      "category_id": 1,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 3,
+      "image_id": 3,
+      "category_id": 1,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 4,
+      "image_id": 4,
+      "category_id": 1,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 5,
+      "image_id": 5,
+      "category_id": 1,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 6,
+      "image_id": 1,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 7,
+      "image_id": 2,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 8,
+      "image_id": 3,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 9,
+      "image_id": 4,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 10,
+      "image_id": 5,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 11,
+      "image_id": 6,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 12,
+      "image_id": 7,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 13,
+      "image_id": 8,
+      "category_id": 2,
+      "bbox": [
+        1.0,
+        1.0,
+        40,
+        40
+      ],
+      "area": 1600,
+      "iscrowd": 0
+    },
+    {
+      "id": 14,
+      "image_id": 1,
+      "category_id": 0,
+      "bbox": [
+        1.0,
+        1.0,
+        50,
+        50
+      ],
+      "area": 2500,
+      "iscrowd": 0
+    }
+  ]
+}

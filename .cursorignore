@@ -1,0 +1,24 @@
+# Secrets / env (gitignored is not enough — the agent can still Read them)
+.env
+.env.*
+*.pem
+*credential*
+*secret*
+*api_key*
+
+# Local venv
+venv/
+
+# Photos in the workspace sandbox (COCO JSON stays readable)
+data/datasets/**/*.jpg
+data/datasets/**/*.jpeg
+data/datasets/**/*.png
+data/datasets/**/*.webp
+data/synth_runs/**/*.png
+data/synth_runs/**/*.jpg
+data/synth_runs/**/*.jpeg
+data/synth_runs/**/*.webp
+
+# Weights
+*.safetensors
+*.pt

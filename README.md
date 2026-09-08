@@ -6,7 +6,7 @@ Docker container for running [ComfyUI](https://github.com/Comfy-Org/ComfyUI) wit
 
 > **Which workflows can I run?** See [WORKFLOWS.md](WORKFLOWS.md) — every provisioned workflow, what it is for, the profile that installs it, and how long it takes.
 
-> **Synthetic dataset / labeling?** See sibling [synth_annotations pipeline doc](../synth_annotations/docs/pipeline-generation-labeling.md) (storage map + roles) and [tools/synth_dataset/README.md](tools/synth_dataset/README.md) (CLI).
+> **Synthetic dataset / labeling?** See sibling [synth_annotations pipeline doc](../synth_annotations/docs/pipeline-generation-labeling.md) (storage map + roles) and [tools/synth_dataset/README.md](tools/synth_dataset/README.md) (CLI). Dataset-augmentation loop (workspace sandbox, no `raw/`): [data/README.md](data/README.md).
 
 ## About
 

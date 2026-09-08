@@ -1,0 +1,107 @@
+{
+  "images": [
+    {
+      "id": 100,
+      "file_name": "s_person_0.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 101,
+      "file_name": "s_person_1.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 102,
+      "file_name": "s_person_2.jpg",
+      "width": 200,
+      "height": 200
+    },
+    {
+      "id": 103,
+      "file_name": "s_person_3.jpg",
+      "width": 200,
+      "height": 200
+    }
+  ],
+  "categories": [
+    {
+      "id": 7,
+      "name": "person",
+      "supercategory": "ppe"
+    },
+    {
+      "id": 3,
+      "name": "construction-safety",
+      "supercategory": "none"
+    }
+  ],
+  "annotations": [
+    {
+      "id": 1,
+      "image_id": 100,
+      "category_id": 7,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 2,
+      "image_id": 101,
+      "category_id": 7,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 3,
+      "image_id": 102,
+      "category_id": 7,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 4,
+      "image_id": 103,
+      "category_id": 7,
+      "bbox": [
+        1.0,
+        1.0,
+        10,
+        10
+      ],
+      "area": 100,
+      "iscrowd": 0
+    },
+    {
+      "id": 5,
+      "image_id": 100,
+      "category_id": 3,
+      "bbox": [
+        1.0,
+        1.0,
+        80,
+        80
+      ],
+      "area": 6400,
+      "iscrowd": 0
+    }
+  ]
+}

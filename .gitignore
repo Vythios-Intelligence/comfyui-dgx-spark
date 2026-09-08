@@ -27,3 +27,13 @@ tools/synth_dataset/weights/*.pt
 tools/synth_dataset/weights/*.safetensors
 tools/synth_dataset/weights/*.bin
 !tools/synth_dataset/weights/README.md
+
+# Workspace generation sandbox (dumps, seeds, staging runs — not training SoT)
+data/datasets/**
+!data/datasets/.gitkeep
+data/exports/**
+!data/exports/.gitkeep
+data/synth_runs/**
+!data/synth_runs/.gitkeep
+!data/README.md
+data/*.zip

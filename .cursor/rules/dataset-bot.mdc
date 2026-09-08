@@ -1,0 +1,47 @@
+---
+description: Dataset-augmentation loop allowlist — write only under data/, never shared/datasets or secrets
+alwaysApply: true
+---
+
+# Dataset bot (workspace sandbox)
+
+This checkout is the Grok bot surface. The dump to augment lives in **this repo’s** `data/`. `/srv/vythios/shared/datasets` (including `raw/`) is **out of the loop**.
+
+## Allowlist (write / modify)
+
+- `data/datasets/<name>/` — operator drop or `fetch --dest` here
+- `data/exports/` — tag / pick / compare / distribution JSON
+- `data/synth_runs/<run_id>/` — `coco --out-root data/synth_runs`
+- Lightly `lightly_studio.db` (cwd = lightly-studio) indexing sandbox paths
+
+## Forbidden
+
+- Any path under `/srv/vythios/shared/datasets` — no list, no Read of JPG, no fetch dest
+- `fetch` whose dest is `raw/` or `datasets/raw/`
+- `fetch --force` on the training SoT (always). `--force` only if Juan asks **for that sandbox name** under `data/datasets/<name>`
+- `rm -rf`, `git push --force`, `git commit` / `git push` unless Juan asks
+- `docker compose down` / volume wipe
+- Opening `.env` or logging `HF_TOKEN` / `ROBOFLOW_API_KEY`
+- `Read` of images (`.cursorignore` already hides sandbox photos)
+- Pasting a full COCO JSON into chat (file names + client bboxes). Run `audit` / `compare_audit` and report counts
+- Augmenting `valid/` or `test/` — train only
+- Editing `ComfyUI/`, unrelated `custom_nodes/`, weights, `cache/huggingface`, Isaac
+- `ComfyUI/AGENTS.md` does not govern this loop
+
+## Flags
+
+- `--dest`, `--coco`, `--out`, `--out-dir`, `--out-root` always under this repo’s `data/`
+- `coco` **must** pass `--out-root data/synth_runs`. Omitting it writes `/srv/vythios/shared/comfy/output/synth_runs`
+- `--source-coco` = in-repo SAM3 ontology (`tools/synth_dataset/ontologies/`), not the client train JSON
+- Qwen does not change bbox scale. Absence classes: `match_recipe.py` then `--bridges` only if a pack matches the dump
+- Fill gaps = class×S/M/L (`< 8` boxes) **and** class_images among **variable** classes (coverage peel; scene defaults never get `clase:all`). Instance host crop; dest fit or downscale ≤ 1. Boxes not equalized. Omit `--target`; do not hardcode class names
+
+## Missing dump
+
+If `data/datasets/<name>/train/_annotations.coco.json` is missing: **stop** and ask Juan to drop the COCO there. Do **not** search `/srv/vythios/shared/datasets`.
+
+## After compare
+
+`compare_audit` is dry-union only. If the JSON looks good, Juan (not the bot) may copy to `raw/`. No promote script.
+
+`comfy_load` may copy a seed PNG to `/srv/vythios/shared/comfy/input/seeds/` (engine plumbing). Do not list that folder or Read those PNGs. Do not explore `/srv/vythios/shared/comfy`.

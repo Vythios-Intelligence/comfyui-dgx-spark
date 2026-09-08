@@ -19,7 +19,7 @@ Architecture and storage map (repo vs data roots):
 | `ISAAC_DATA_ROOT` | `/srv/vythios/shared/isaac` |
 | Isaac runs / GT | `/srv/vythios/shared/isaac/output/runs/<run_id>/` |
 
-Put images and run outputs under `$COMFY_DATA_ROOT` (or Isaac), **not** under this repository.
+Put engine images and run outputs under `$COMFY_DATA_ROOT` (or Isaac), **not** under this repository — except the **Grok dataset loop**, which stages under [`data/`](../../data/README.md) (`datasets/`, `exports/`, `synth_runs/`). That sandbox is gitignored. `/srv/vythios/shared/datasets` is out of the loop.
 
 **Runtime workflows:** edit / load / test only from shared  
 `/srv/vythios/shared/comfy/user/default/workflows/` (not stored in this git repo).  
@@ -137,12 +137,14 @@ Full flags: [`CLI.md`](CLI.md).
 
 ```bash
 ./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py coco \
-  --image-list /path/to/seeds.txt \
-  --source-coco tools/synth_dataset/ontologies/construction_rebar.json \
+  --image-list data/exports/<name>_seeds_person_S.txt \
+  --source-coco tools/synth_dataset/ontologies/construction_ppe.json \
+  --bridges ppe --complete-absence \
+  --out-root data/synth_runs \
   --angles 0,72,144,216,288
 ```
 
-One path per line; each seed gets its own `run_id`. See [`CLI.md`](CLI.md) and the Lightly Studio README under `/srv/vythios/shared/projects/lightly-studio/`.
+One path per line; each seed gets its own `run_id`. Seed lists for the Grok loop come from Lightly `pick_seeds.py` with `--coco` / `--out-dir` under `data/`. Operator guide: `/srv/vythios/shared/projects/lightly-studio/README.md` (seed loop). Staging for that loop: `--out-root data/synth_runs` — it does not write `datasets/raw/`.
 
 ### SAM3-only label → COCO
 
@@ -218,6 +220,31 @@ See `/srv/vythios/shared/projects/gomez/isaac/README.md`.
 - If Qwen yields black images after enabling a SAM3 node, re-check blacklist / restart.
 - COCO export/validate/audit SoT: `synth_annotations` (CLI). No `ComfyUI-SynthCOCO` custom node in this checkout.
 - **No `promote` in this CLI yet** — staging never merges into train.
+
+
+## Workspace sandbox (Grok bot)
+
+Canonical write/delete map: [`data/README.md`](../../data/README.md). Skill: `.cursor/skills/improve-dataset/SKILL.md`.
+
+Cursor Windows → SSH to spark-node1. Open **this** checkout. Two venvs: Lightly `lightly-studio/.venv` (cwd owns the DB) and this repo’s `venv`. One chat = one dataset name.
+
+| Step | Where | Command sketch |
+|---|---|---|
+| Dump | Operator | `data/datasets/<name>/train/_annotations.coco.json` (if missing, stop — do not search `shared/datasets`) |
+| Tag / pick | lightly-studio `.venv` | `--coco` and `--out` / `--out-dir` under `data/` |
+| Generate | this `venv`, Comfy up | `coco --image-list data/exports/… --out-root data/synth_runs` + in-repo `--source-coco` |
+| Gate | this `venv`, no GPU | `compare_audit.py` train vs `data/synth_runs/<run>/coco` |
+| Promote | Human | Optional copy to `datasets/raw/` after the JSON looks good |
+
+Never `fetch --force` on `raw/`. Never `git push --force`. Qwen does not change bbox scale; `no-vest` → `--bridges ppe --complete-absence`.
+
+```bash
+./venv/bin/python tools/synth_dataset/compare_audit.py \
+  data/datasets/<name>/train \
+  data/synth_runs/<run_id>/coco \
+  --target person:S \
+  --out data/exports/<name>_compare.json
+```
 
 
 ## Balance (class × bbox size)

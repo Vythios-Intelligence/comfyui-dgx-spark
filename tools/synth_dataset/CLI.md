@@ -13,17 +13,17 @@ Command-line client for **staging** generation and labeling on DGX Spark (Qwen m
 | Priority | Modes | Purpose |
 |---|---|---|
 | **Primary** | `coco`, `label`, `validate`, `render` | Generate / label / validate staging COCO; Isaac smoke → `$ISAAC_DATA_ROOT` |
-| **Secondary** | `masks` | SAM3 overlay only (no YOLO/COCO) |
+| **Secondary** | `masks`, `audit`, `compare-audit`, `balance` | Overlay, coverage audit, dry-union gate, dry-run planner |
 
 Inventory **training GT** (RGB + masks + `count_gt`) is produced by the sibling **Isaac** project, not by Comfy SAM3.
 
-The CLI is an HTTP client to ComfyUI (`http://127.0.0.1:8188`, override `COMFY_URL`). Comfy staging archives land under:
+The CLI is an HTTP client to ComfyUI (`http://127.0.0.1:8188`, override `COMFY_URL`). Engine default staging is:
 
 ```text
 /srv/vythios/shared/comfy/output/synth_runs/<run_id>/
 ```
 
-Do not put seeds or run outputs in the git checkout — use `$COMFY_DATA_ROOT` (default `/srv/vythios/shared/comfy`).
+The **Grok dataset loop** must pass `--out-root data/synth_runs` so runs land in this checkout’s sandbox, not the engine default. See [`data/README.md`](../../data/README.md).
 
 ---
 
@@ -105,7 +105,7 @@ cd /srv/vythios/shared/projects/gomez/comfyui-dgx-spark
   --angles 0,72,144,216,288
 ```
 
-Batch seeds: `--image-list` (one path per line; one `run_id` per seed).
+Batch seeds: `--image-list` (one path per line; one `run_id` per seed). For the Grok loop, build the list with Lightly `pick_seeds.py --coco data/datasets/<name>/train --out-dir data/exports`. `--source-coco` is the SAM3 ontology of generated views, not the train JSON. **Always** pass `--out-root data/synth_runs`.
 
 ### `label` — SAM3 only → YOLO → staging COCO
 
@@ -168,12 +168,44 @@ Sync / check shared only: `./tools/synth_dataset/sync_workflows.sh status` (work
 
 ## audit
 
-Count class × COCO-S/M/L (and relative size) coverage. Python is the judge; `merge_train` is always false.
+Count class × COCO-S/M/L **boxes and unique images**. Presence among **variable** classes after coverage peel (scene defaults skipped). Python is the judge; `merge_train` is always false. A TSV goes to stderr (`n_boxes` vs `n_images`, `scene_default`, `hosted_by`); JSON to stdout.
 
 ```bash
-./venv/bin/python tools/synth_dataset/run_multiangle_coco.py audit <dataset_or_annotations_path>
-# same via: uv run --project /srv/vythios/shared/projects/gomez/synth_annotations synth-annotations audit <path>
+./venv/bin/python tools/synth_dataset/audit.py --name <name> \
+  --out data/exports/<name>_distribution.json
+./venv/bin/python tools/synth_dataset/balance_review.py --name <name> \
+  --out data/exports/<name>_balance.json
+# same: run_multiangle_coco.py audit data/datasets/<name>/train
+# same: synth-annotations balance-review …
 ```
+
+## compare-audit
+
+Dry-union sandbox **train** with `data/synth_runs/<run>/coco`. Categories match by name; `construction-safety` is ignored. Never writes train or `raw/`.
+
+```bash
+./venv/bin/python tools/synth_dataset/compare_audit.py \
+  data/datasets/<name>/train \
+  data/synth_runs/<run_id>/coco \
+  --out data/exports/<name>_compare.json
+# same: run_multiangle_coco.py compare-audit …
+# optional: --target clase:S|M|L|all (repeatable). Default: coco_size + class_images gaps.
+```
+
+Exit 0 if the target cell improves (boxes for S/M/L, `n_images` for `:all`), the cell stays ≤ threshold + `--target-overshoot` (default 32), no new FAIL cells appear, and off-target **variable** classes do not gain more than `--collateral-max` boxes (default 8). Scene-default dest labels and `implies_on_fill` (host + siblings) are not collateral. `--target-overshoot -1` disables the cap. Majority-class share may rise. Boxes are not equalized.
+
+## copy-paste
+
+Fill class×S/M/L **and** variable-class image gaps by pasting **this host instance** (not the whole photo) onto other train photos. Cluster = boxes contained in that host; mutex siblings dropped. Dest strictly larger if it exists, otherwise downscale ≤ 1 to fit (never upscale). The paste rectangle is the new box (no SAM3, no Qwen). Staging under `data/synth_runs`. Never writes `raw/`.
+
+```bash
+./venv/bin/python tools/synth_dataset/copy_paste.py --name <name> \
+  --label-mode scene \
+  --out-root data/synth_runs \
+  --visualize
+```
+
+Omit `--target` to fill every `coco_size` and `class_images` audit gap. Optional `--target clase:bin` restricts cells (`clase:all` = any bbox size, interleaved S/M/L). `--label-mode scene` copies background labels + paste (use this if a human may promote). `pasted-only` emits only the new boxes. Then `compare_audit` the run’s `coco/`.
 
 ## balance
 
