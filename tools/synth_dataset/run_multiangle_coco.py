@@ -9,6 +9,8 @@ Modes:
   validate      — integrity-check a COCO instances.json
   audit         — class × bbox-size coverage gaps via synth_annotations (staging only)
   compare-audit — dry-union train + staging; gate deltas (never writes train/raw)
+  measure-zoom  — score seed vs wide/medium/close staging (COCO; no fill until PASS)
+  label-audit   — offline staging label quality report (no GPU)
   balance       — audit → plan → dry-run (default) or execute staging loop (never promote)
 
 Uses ComfyUI-SAM3-DGX-Spark (SAM3Grounding + SaveYOLOLabels).
@@ -38,6 +40,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -52,7 +55,28 @@ import wf_smoke  # noqa: E402
 
 sys.argv = _argv
 
+from lib.camera_zoom import (  # noqa: E402
+    DEFAULT_N_VIEWS,
+    camera_grid,
+    cell_seed,
+    parse_angles_arg,
+    parse_float_list,
+    patch_camera,
+    resolve_cell_pitch,
+    resolve_cell_zoom,
+    resolve_yaws,
+    view_filename,
+)
 from lib.comfy_load import resolve_load_image_name  # noqa: E402
+from lib.look_prompt import (  # noqa: E402
+    look_phrase,
+    parse_looks_arg,
+    patch_look,
+    restore_text,
+    sample_look,
+    snapshot_text,
+)
+from lib.photometric import apply_photometric_file  # noqa: E402
 from lib.synonyms import load_bridge_packs, parse_bridges_arg  # noqa: E402
 from lib.yolo_to_coco_staging import export_staging_coco  # noqa: E402
 from sam3_annotate_comfy import (  # noqa: E402
@@ -72,7 +96,7 @@ ONTOLOGY_PPE = HERE / "ontologies" / "construction_ppe.json"
 ONTOLOGY_REBAR = HERE / "ontologies" / "construction_rebar.json"
 DEFAULT_OUT_ROOT = Path("/srv/vythios/shared/comfy/output/synth_runs")
 DEFAULT_INPUT_DIR = Path("/srv/vythios/shared/comfy/input")
-DEFAULT_ANGLES = "0,72,144,216,288"
+DEFAULT_ANGLES = "random"
 DEFAULT_ISAAC_DATA_ROOT = Path(
     os.environ.get("ISAAC_DATA_ROOT", "/srv/vythios/shared/isaac")
 )
@@ -129,6 +153,16 @@ def finish_coco_export(
     meta_extra: dict | None = None,
 ) -> dict:
     log("export staging COCO + visualizations (no merge)")
+    if n_images <= 0:
+        log("no kept views; skip COCO export")
+        meta_path = run_dir / "run_meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["finished"] = datetime.now(timezone.utc).isoformat()
+        meta["n_images"] = 0
+        if meta_extra:
+            meta.update(meta_extra)
+        meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        return {"json": None, "visualizations": None, "n_images": 0}
     summary = export_staging_coco(
         source_coco,
         yolo_dir,
@@ -253,39 +287,170 @@ def generate_angles(
     run_images_dir: Path,
     comfy_output: Path,
     filename_prefix: str,
+    zooms: list[float] | None = None,
+    verticals: list[float] | None = None,
+    looks: list[str] | None = None,
 ) -> list[Path]:
+    """Generate yaw×zoom×pitch views.
+
+    ``zooms=None`` samples far-biased [2, 8] per cell (never wide).
+    ``verticals=None`` samples CCTV pitch.
+    """
     prompt, ks_id, mc_id, save_id = build_multiangle_prompt(workflow, input_name)
     prompt[save_id]["inputs"]["filename_prefix"] = filename_prefix
+    text_snap = snapshot_text(prompt) if looks else {}
+    grid = camera_grid(angles, zooms, verticals)
     generated: list[Path] = []
-    for i, angle in enumerate(angles):
-        seed = seed0 + i
-        prompt[ks_id]["inputs"]["seed"] = seed
-        prompt[mc_id]["inputs"]["horizontal_angle"] = float(angle)
-        log(f"generate {i+1}/{len(angles)}: angle={angle} seed={seed}")
-        res = run_prompt(prompt)
-        log(f"  done in {res['total_s']}s prompt_id={res['prompt_id']}")
-        outs = collect_output_images(res["history"], comfy_output)
-        if not outs:
-            raise RuntimeError(f"no SaveImage outputs for angle={angle}")
-        outs = sorted(outs, key=lambda p: p.stat().st_mtime, reverse=True)
-        src = outs[0]
-        dest = run_images_dir / f"angle_{int(angle):03d}_seed_{seed}{src.suffix}"
-        shutil.copy2(src, dest)
+    for i, (angle, zoom, pitch) in enumerate(grid):
+        if looks:
+            restore_text(prompt, text_snap)
+            patch_look(prompt, look_phrase(sample_look(seed0, i, looks)))
+        seed = cell_seed(seed0, i, 0)
+        dest = _generate_one_view(
+            prompt=prompt,
+            ks_id=ks_id,
+            mc_id=mc_id,
+            angle=angle,
+            zoom=resolve_cell_zoom(zoom, seed0, i, 0),
+            vertical=resolve_cell_pitch(pitch, seed0, angle, 0),
+            seed=seed,
+            run_images_dir=run_images_dir,
+            comfy_output=comfy_output,
+            i=i,
+            n=len(grid),
+        )
         generated.append(dest)
-        # quick black-image check (mean luminance)
-        try:
-            from PIL import Image
-            import statistics
-
-            im = Image.open(dest).convert("L")
-            sample = list(im.resize((64, 64)).getdata())
-            mean = statistics.fmean(sample)
-            if mean < 2.0:
-                log(f"  WARNING: near-black image mean_luma={mean:.2f} (SAM3 node interference?)")
-        except Exception as exc:  # noqa: BLE001
-            log(f"  (luma check skipped: {exc})")
-        log(f"  saved {dest.name}")
     return generated
+
+
+def _generate_one_view(
+    *,
+    prompt: dict,
+    ks_id: str,
+    mc_id: str,
+    angle: float,
+    zoom: float | None,
+    seed: int,
+    run_images_dir: Path,
+    comfy_output: Path,
+    i: int = 0,
+    n: int = 1,
+    vertical: float | None = None,
+) -> Path:
+    prompt[ks_id]["inputs"]["seed"] = seed
+    patch_camera(
+        prompt, mc_id, horizontal_angle=angle, zoom=zoom, vertical_angle=vertical
+    )
+    z_note = f" zoom={zoom}" if zoom is not None else ""
+    p_note = f" pitch={vertical}" if vertical is not None else ""
+    log(f"generate {i+1}/{n}: angle={angle}{z_note}{p_note} seed={seed}")
+    res = run_prompt(prompt)
+    log(f"  done in {res['total_s']}s prompt_id={res['prompt_id']}")
+    outs = collect_output_images(res["history"], comfy_output)
+    if not outs:
+        raise RuntimeError(f"no SaveImage outputs for angle={angle} zoom={zoom}")
+    outs = sorted(outs, key=lambda p: p.stat().st_mtime, reverse=True)
+    src = outs[0]
+    dest = run_images_dir / view_filename(
+        angle, seed, src.suffix, zoom=zoom, vertical=vertical
+    )
+    shutil.copy2(src, dest)
+    try:
+        from PIL import Image
+        import statistics
+
+        im = Image.open(dest).convert("L")
+        sample = list(im.resize((64, 64)).getdata())
+        mean = statistics.fmean(sample)
+        if mean < 2.0:
+            log(f"  WARNING: near-black image mean_luma={mean:.2f} (SAM3 node interference?)")
+    except Exception as exc:  # noqa: BLE001
+        log(f"  (luma check skipped: {exc})")
+    log(f"  saved {dest.name}")
+    return dest
+
+
+def _apply_photometric_kept(
+    dest: Path,
+    seed: int,
+    yolo_dir: Path | None,
+    *,
+    enabled: bool,
+) -> None:
+    if not enabled:
+        return
+    extra = []
+    if yolo_dir is not None:
+        extra.append(yolo_dir / "images" / "train" / dest.name)
+    apply_photometric_file(dest, int(seed) ^ 0xA5A5, extra=extra)
+    log(f"  photometric {dest.name}")
+
+
+def _yolo_class_counts(label_path: Path, class_names: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    if not label_path.is_file():
+        return counts
+    for ln in label_path.read_text(encoding="utf-8").splitlines():
+        parts = ln.strip().split()
+        if len(parts) < 5:
+            continue
+        try:
+            cid = int(float(parts[0]))
+        except ValueError:
+            continue
+        if 0 <= cid < len(class_names):
+            name = class_names[cid]
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _mean_luma_path(path: Path) -> float | None:
+    try:
+        from PIL import Image
+        import statistics
+
+        im = Image.open(path).convert("L")
+        sample = list(im.resize((64, 64)).getdata())
+        return float(statistics.fmean(sample))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _seed_counts_from_train(
+    args: argparse.Namespace,
+    src_image: Path,
+) -> dict[str, int] | None:
+    """Load train dump class counts for the seed image when --name/--train given."""
+    from lib.measure_zoom import class_counts, image_id_by_file_name
+    from workspace_paths import assert_not_shared_datasets, require_train_coco
+
+    name = getattr(args, "name", None)
+    train = getattr(args, "train", None)
+    if not name and not train:
+        return None
+    if name:
+        train_path = require_train_coco(name)
+    else:
+        train_path = Path(train)
+        assert_not_shared_datasets(train_path, what="train")
+        if train_path.is_dir():
+            cand = train_path / "_annotations.coco.json"
+            if not cand.is_file():
+                return None
+            train_path = cand
+    if not train_path.is_file():
+        return None
+    train_coco = json.loads(train_path.read_text(encoding="utf-8"))
+    seed_id = image_id_by_file_name(train_coco, src_image.name)
+    if seed_id is None:
+        return class_counts(train_coco)  # fallback: whole train
+    return class_counts(train_coco, image_id=seed_id)
+
+
+def _ontology_names(source_coco: dict, pack=None) -> list[str]:
+    from sam3_annotate_comfy import ontology_class_list
+
+    return ontology_class_list(source_coco, pack)
 
 
 def _read_image_list(path: Path) -> list[Path]:
@@ -326,7 +491,11 @@ def _label_policy_from_args(args: argparse.Namespace, *, using_classes: bool):
         complete_absence = False
     if getattr(args, "no_complete_absence", False):
         complete_absence = False
-    if complete_absence and not pack.absence.ensure_person_for and not pack.absence.infer_absence:
+    if complete_absence and not (
+        pack.absence.host_class
+        or pack.absence.ensure_host_for
+        or pack.absence.infer_absence
+    ):
         raise SystemExit(
             "--complete-absence requires a bridge pack with absence_rules "
             "(e.g. --bridges ppe --complete-absence)"
@@ -341,6 +510,19 @@ def cmd_coco(args: argparse.Namespace) -> int:
             f"(recipes: {ONTOLOGY_PPE.name}, {ONTOLOGY_REBAR.name})"
         )
     source_coco = json.loads(Path(args.source_coco).read_text(encoding="utf-8"))
+    complete_absence_flag = bool(getattr(args, "complete_absence", False))
+    if getattr(args, "no_complete_absence", False):
+        complete_absence_flag = False
+    try:
+        from lib.match_recipe import assert_bridges_for_ontology
+
+        assert_bridges_for_ontology(
+            source_coco,
+            bridges_arg=getattr(args, "bridges", None),
+            complete_absence=complete_absence_flag,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"coco: {exc}") from exc
     pack, allow_identity, complete_absence = _label_policy_from_args(
         args, using_classes=False
     )
@@ -369,7 +551,7 @@ def cmd_coco(args: argparse.Namespace) -> int:
             log(f"=== seed {idx + 1}/{len(seeds)}: {seed} (run_id={run_id}) ===")
             try:
                 _run_coco_one(args, seed, run_id, source_coco, info)
-            except SystemExit as exc:
+            except Exception as exc:  # noqa: BLE001
                 log(f"  seed skipped: {exc}")
                 rc = 1
         return rc
@@ -392,11 +574,54 @@ def _run_coco_one(
     source_coco: dict,
     info,
 ) -> int:
+    from lib.view_judge import judge_view
+
     run_dir = Path(args.out_root) / run_id
     images_dir = run_dir / "images"
     yolo_dir = run_dir / "yolo"
     coco_dir = run_dir / "coco"
     images_dir.mkdir(parents=True, exist_ok=True)
+
+    zooms_raw = getattr(args, "zooms", None)
+    zooms = parse_float_list(zooms_raw) if zooms_raw else None
+    if zooms is not None and len(zooms) == 0:
+        zooms = None
+    verts_raw = getattr(args, "vertical_angles", None)
+    verticals = parse_float_list(verts_raw) if verts_raw else None
+    if verticals is not None and len(verticals) == 0:
+        verticals = None
+
+    pack = getattr(args, "_bridge_pack", None)
+    complete_absence = bool(getattr(args, "_complete_absence", False))
+    no_judge = bool(getattr(args, "no_judge", False))
+    max_retries = int(getattr(args, "max_retries", 2))
+    max_det = int(getattr(args, "sam3_max_detections", -1))
+    absence_classes = pack.absence_class_names() if pack else set()
+    host_class = (pack.absence.host_class if pack else "") or None
+    max_invented = (
+        pack.absence.max_invented_hosts_per_image if pack and host_class else None
+    )
+    class_names = _ontology_names(source_coco, pack)
+    seed_counts = None if no_judge else _seed_counts_from_train(args, src_image)
+    kit_classes = set()
+    if pack is not None:
+        kit_classes = set(pack.absence.require_host_containment) | set(
+            pack.absence.ensure_host_for
+        )
+
+    angles_list = parse_angles_arg(getattr(args, "angles", None))
+    n_yaw = int(getattr(args, "n_views", DEFAULT_N_VIEWS))
+    if angles_list is None and n_yaw < 1:
+        raise SystemExit("--n-views must be >= 1")
+    yaws = resolve_yaws(angles_list, int(args.seed), n_yaw)
+    zoom_mode = "cartesian" if zooms is not None else "far_prior[2,8]"
+    pitch_mode = "cartesian" if verticals is not None else "sample_cctv[-22,8]"
+    angle_mode = "list" if angles_list is not None else "stratified_random"
+    try:
+        looks = parse_looks_arg(getattr(args, "looks", None))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    photometric = bool(getattr(args, "photometric", True))
 
     (run_dir / "run_meta.json").write_text(
         json.dumps(
@@ -407,11 +632,24 @@ def _run_coco_one(
                 "source_coco": str(args.source_coco),
                 "bridges": [
                     str(p)
-                    for p in getattr(getattr(args, "_bridge_pack", None), "sources", [])
-                    or []
+                    for p in getattr(pack, "sources", []) or []
                 ],
-                "complete_absence": bool(getattr(args, "_complete_absence", False)),
+                "complete_absence": complete_absence,
                 "angles": args.angles,
+                "angle_mode": angle_mode,
+                "n_views": n_yaw if angles_list is None else len(yaws),
+                "yaws": yaws,
+                "zooms": zooms_raw if zooms is not None else None,
+                "zoom_mode": zoom_mode,
+                "vertical_angles": verts_raw if verticals is not None else None,
+                "pitch_mode": pitch_mode,
+                "seed": int(args.seed),
+                "seed_mode": "cell_rng",
+                "looks": looks,
+                "photometric": photometric,
+                "no_judge": no_judge,
+                "max_retries": max_retries,
+                "sam3_max_detections": max_det,
                 "labeler": "comfyui_sam3_dgx_spark",
                 "merge_train": False,
                 "started": datetime.now(timezone.utc).isoformat(),
@@ -426,25 +664,20 @@ def _run_coco_one(
         src_image, Path(args.comfy_input), comfy_output=Path(args.comfy_output)
     )
     prefix = f"synth_runs/{run_id}/gen/Qwen_MA"
-    angles = [float(x) for x in args.angles.split(",") if x.strip() != ""]
-    if not angles:
-        raise SystemExit("empty --angles")
+    if not yaws:
+        raise SystemExit("empty yaws (set --angles or --n-views)")
 
+    grid = camera_grid(yaws, zooms, verticals)
+    n_views = len(grid)
     log(f"run_dir={run_dir}")
-    log(f"generating {len(angles)} angles via ComfyUI {BASE}")
-    generated = generate_angles(
-        workflow=Path(args.workflow),
-        input_name=input_name,
-        angles=angles,
-        seed0=args.seed,
-        run_images_dir=images_dir,
-        comfy_output=Path(args.comfy_output),
-        filename_prefix=prefix,
+    log(
+        f"generating {n_views} views "
+        f"(yaws={yaws}, zooms={zooms if zooms is not None else zoom_mode}, "
+        f"pitch={verticals if verticals is not None else pitch_mode}) "
+        f"via ComfyUI {BASE} judge={'off' if no_judge else 'on'}"
     )
 
-    log(f"SAM3 annotate {len(generated)} images (ComfyUI-SAM3-DGX-Spark)")
-    annotate_images_comfy(
-        generated,
+    annotate_kw = dict(
         source_coco=source_coco,
         yolo_root=yolo_dir,
         run_prompt=run_prompt,
@@ -454,11 +687,137 @@ def _run_coco_one(
         comfy_output=Path(args.comfy_output),
         workflow=Path(args.sam3_workflow),
         confidence=args.sam3_confidence,
+        max_detections=max_det,
         label_rel_prefix=f"synth_runs/{run_id}/yolo/labels/train",
         allow_identity=getattr(args, "_allow_identity", True),
-        complete_absence=getattr(args, "_complete_absence", False),
-        bridge_pack=getattr(args, "_bridge_pack", None),
+        complete_absence=complete_absence,
+        bridge_pack=pack,
     )
+
+    judge_meta: dict[str, Any] = {
+        "n_generated": 0,
+        "n_kept": 0,
+        "n_retried": 0,
+        "n_rejected": 0,
+        "reasons": {},
+    }
+    generated: list[Path] = []
+
+    if no_judge:
+        generated = generate_angles(
+            workflow=Path(args.workflow),
+            input_name=input_name,
+            angles=yaws,
+            seed0=args.seed,
+            run_images_dir=images_dir,
+            comfy_output=Path(args.comfy_output),
+            filename_prefix=prefix,
+            zooms=zooms,
+            verticals=verticals,
+            looks=looks,
+        )
+        log(f"SAM3 annotate {len(generated)} images (ComfyUI-SAM3-DGX-Spark)")
+        annotate_images_comfy(generated, **annotate_kw)
+        for gi, dest in enumerate(generated):
+            _apply_photometric_kept(
+                dest,
+                cell_seed(int(args.seed), gi, 0),
+                yolo_dir,
+                enabled=photometric,
+            )
+        judge_meta["n_generated"] = len(generated)
+        judge_meta["n_kept"] = len(generated)
+    else:
+        prompt, ks_id, mc_id, save_id = build_multiangle_prompt(
+            Path(args.workflow), input_name
+        )
+        prompt[save_id]["inputs"]["filename_prefix"] = prefix
+        text_snap = snapshot_text(prompt)
+        n_cells = len(grid)
+        for i, (angle, zoom, pitch) in enumerate(grid):
+            kept = False
+            last_reasons: list[str] = []
+            for attempt in range(max_retries + 1):
+                restore_text(prompt, text_snap)
+                look_name = None
+                if looks and attempt == 0:
+                    look_name = sample_look(int(args.seed), i, looks)
+                    n_txt = patch_look(prompt, look_phrase(look_name))
+                    if not n_txt:
+                        log("  look: no text node in workflow; skip phrase")
+                seed = cell_seed(int(args.seed), i, attempt)
+                z = resolve_cell_zoom(zoom, int(args.seed), i, attempt)
+                vertical = resolve_cell_pitch(pitch, int(args.seed), angle, attempt)
+                if attempt > 0:
+                    judge_meta["n_retried"] += 1
+                    log(
+                        f"  retry cell {i} attempt={attempt} "
+                        f"seed={seed} pitch={vertical} zoom={z} look=off"
+                    )
+                elif look_name:
+                    log(f"  look={look_name}")
+                dest = _generate_one_view(
+                    prompt=prompt,
+                    ks_id=ks_id,
+                    mc_id=mc_id,
+                    angle=angle,
+                    zoom=z,
+                    vertical=vertical,
+                    seed=seed,
+                    run_images_dir=images_dir,
+                    comfy_output=Path(args.comfy_output),
+                    i=i,
+                    n=n_cells,
+                )
+                judge_meta["n_generated"] += 1
+                _, stats_map = annotate_images_comfy([dest], **annotate_kw)
+                stem = dest.stem
+                stats = stats_map.get(stem) or {
+                    "n_dropped": 0,
+                    "n_invented": 0,
+                    "n_hosts_pruned": 0,
+                    "flagged": False,
+                }
+                label_path = yolo_dir / "labels" / "train" / f"{stem}.txt"
+                counts = _yolo_class_counts(label_path, class_names)
+                luma = _mean_luma_path(dest)
+                verdict = judge_view(
+                    view_class_counts=counts,
+                    seed_class_counts=seed_counts,
+                    host_class=host_class,
+                    absence_classes=absence_classes,
+                    luma=luma,
+                    n_invented=int(stats.get("n_invented") or 0),
+                    max_invented=max_invented,
+                    flagged=bool(stats.get("flagged")),
+                    kit_classes=kit_classes or None,
+                )
+                if verdict["pass"]:
+                    generated.append(dest)
+                    judge_meta["n_kept"] += 1
+                    kept = True
+                    log(f"  KEEP {dest.name} counts={counts}")
+                    _apply_photometric_kept(
+                        dest, seed, yolo_dir, enabled=photometric
+                    )
+                    break
+                last_reasons = list(verdict["reasons"])
+                log(f"  REJECT {dest.name} reasons={last_reasons}")
+                # Remove failed view so it does not enter COCO
+                for p in (
+                    dest,
+                    label_path,
+                    yolo_dir / "images" / "train" / dest.name,
+                ):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except TypeError:
+                        if p.is_file():
+                            p.unlink()
+            if not kept:
+                judge_meta["n_rejected"] += 1
+                for r in last_reasons or ["unknown"]:
+                    judge_meta["reasons"][r] = judge_meta["reasons"].get(r, 0) + 1
 
     finish_coco_export(
         run_dir=run_dir,
@@ -467,8 +826,10 @@ def _run_coco_one(
         coco_dir=coco_dir,
         n_images=len(generated),
         meta_extra={
-            "n_generated": len(generated),
+            "n_generated": judge_meta["n_generated"],
+            "n_kept": judge_meta["n_kept"],
             "source": "qwen_augmented",
+            "judge": judge_meta,
         },
     )
     return 0
@@ -496,6 +857,20 @@ def cmd_label(args: argparse.Namespace) -> int:
             "label requires --classes (e.g. --classes 'widget,bolt') "
             "or --source-coco PATH (ontology JSON)"
         )
+    if not using_classes:
+        complete_absence_flag = bool(getattr(args, "complete_absence", False))
+        if getattr(args, "no_complete_absence", False):
+            complete_absence_flag = False
+        try:
+            from lib.match_recipe import assert_bridges_for_ontology
+
+            assert_bridges_for_ontology(
+                source_coco,
+                bridges_arg=getattr(args, "bridges", None),
+                complete_absence=complete_absence_flag,
+            )
+        except ValueError as exc:
+            raise SystemExit(f"label: {exc}") from exc
     pack, allow_identity, complete_absence = _label_policy_from_args(
         args, using_classes=using_classes
     )
@@ -550,6 +925,7 @@ def cmd_label(args: argparse.Namespace) -> int:
         comfy_output=Path(args.comfy_output),
         workflow=Path(args.sam3_workflow),
         confidence=args.sam3_confidence,
+        max_detections=int(getattr(args, "sam3_max_detections", -1)),
         label_rel_prefix=f"synth_runs/{run_id}/yolo/labels/train",
         allow_identity=allow_identity,
         complete_absence=complete_absence,
@@ -720,7 +1096,6 @@ def cmd_balance(args: argparse.Namespace) -> int:
         try:
             report = audit_path(
                 Path(args.path),
-                coco_size_threshold=args.coco_size_threshold,
                 rel_size_threshold=args.rel_size_threshold,
                 class_balance_ratio=getattr(args, "class_balance_ratio", 0.5),
                 **_balance_kw(args),
@@ -829,7 +1204,6 @@ def cmd_audit(args: argparse.Namespace) -> int:
         assert_not_shared_datasets(args.path, what="path")
         report = audit_path(
             Path(args.path),
-            coco_size_threshold=args.coco_size_threshold,
             rel_size_threshold=args.rel_size_threshold,
             class_balance_ratio=getattr(args, "class_balance_ratio", 0.5),
             **_balance_kw(args),
@@ -863,7 +1237,6 @@ def cmd_compare_audit(args: argparse.Namespace) -> int:
         report = compare_audit_paths(
             Path(args.train),
             [Path(p) for p in args.staging],
-            coco_size_threshold=args.coco_size_threshold,
             rel_size_threshold=args.rel_size_threshold,
             ignore_classes=args.ignore_class or None,
             targets=args.target or None,
@@ -895,6 +1268,205 @@ def cmd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _source_coco_from_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
+    raw = meta.get("source_coco")
+    if not raw or not isinstance(raw, str):
+        return None
+    p = Path(raw)
+    candidates = [p]
+    if not p.is_absolute():
+        candidates.extend((REPO / p, HERE / p, HERE / "ontologies" / p.name))
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                return json.loads(cand.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+    return None
+
+
+def cmd_measure_zoom(args: argparse.Namespace) -> int:
+    """Score seed train boxes vs staging zoom views (COCO JSON; optional luma)."""
+    from lib.match_recipe import bridge_status_from_meta
+    from lib.measure_zoom import (
+        DEFAULT_MAX_COUNT_RATIO,
+        DEFAULT_MAX_TINY_RATE,
+        majority_pass,
+        score_run_from_cocos,
+    )
+    from workspace_paths import assert_not_shared_datasets, require_train_coco
+
+    if args.name:
+        train_path = require_train_coco(args.name)
+    else:
+        train_path = Path(args.train)
+        assert_not_shared_datasets(train_path, what="train")
+        if train_path.is_dir():
+            cand = train_path / "_annotations.coco.json"
+            if not cand.is_file():
+                raise SystemExit(f"missing {cand}")
+            train_path = cand
+
+    train_coco = json.loads(train_path.read_text(encoding="utf-8"))
+
+    seed_results: list[dict[str, Any]] = []
+    for staging in args.staging:
+        staging_path = Path(staging)
+        assert_not_shared_datasets(staging_path, what="staging")
+        coco_json = staging_path
+        images_dir = args.images_dir
+        extra_dirs: list[Path] = []
+        meta: dict = {}
+        if staging_path.is_dir():
+            coco_json = staging_path / "_annotations.coco.json"
+            if not coco_json.is_file():
+                coco_json = staging_path / "coco" / "_annotations.coco.json"
+            if images_dir is None:
+                for cand in (
+                    staging_path / "images",
+                    staging_path.parent / "images",
+                ):
+                    if cand.is_dir():
+                        images_dir = cand
+                        break
+            meta_path = staging_path / "run_meta.json"
+            if not meta_path.is_file():
+                meta_path = staging_path.parent / "run_meta.json"
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not Path(coco_json).is_file():
+            raise SystemExit(f"staging COCO not found under {staging_path}")
+        extra_dirs.append(Path(coco_json).parent)
+        staging_coco = json.loads(Path(coco_json).read_text(encoding="utf-8"))
+        seed_file = args.seed_file or meta.get("source_image")
+        if not seed_file:
+            raise SystemExit(
+                f"need --seed-file or run_meta.source_image for staging {staging_path}"
+            )
+        seed_file = Path(seed_file).name
+        clase = args.clase
+        if not clase:
+            raise SystemExit("--clase is required (positive class SAM3 can see)")
+        source_coco = _source_coco_from_meta(meta)
+        bridge = bridge_status_from_meta(source_coco, meta)
+        absence_classes: set[str] = set()
+        host_class = None
+        kit_classes: set[str] = set()
+        bridges_meta = meta.get("bridges") or []
+        if bridges_meta:
+            try:
+                from lib.synonyms import load_bridge_packs
+
+                pack = load_bridge_packs(bridges_meta)
+                absence_classes = pack.absence_class_names()
+                host_class = pack.absence.host_class or None
+                kit_classes = set(pack.absence.require_host_containment) | set(
+                    pack.absence.ensure_host_for
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        one = score_run_from_cocos(
+            train_coco=train_coco,
+            staging_coco=staging_coco,
+            clase=clase,
+            seed_file_name=seed_file,
+            images_dir=Path(images_dir) if images_dir else None,
+            extra_image_dirs=extra_dirs,
+            min_area_span=args.min_area_span,
+            max_count_ratio=getattr(args, "max_count_ratio", DEFAULT_MAX_COUNT_RATIO),
+            max_tiny_rate=getattr(args, "max_tiny_rate", DEFAULT_MAX_TINY_RATE),
+            complete_absence=bool(meta.get("complete_absence")),
+            bridge_ok=bool(bridge.get("ok")),
+            bridge_reason=bridge.get("reason"),
+            absence_classes=absence_classes or None,
+            host_class=host_class,
+            kit_classes=kit_classes or None,
+        )
+        one["staging"] = str(staging_path)
+        one["seed_file"] = seed_file
+        one["bridge"] = bridge
+        seed_results.append(one)
+
+    report = majority_pass(seed_results)
+    report["clase"] = args.clase
+    report["train"] = str(train_path)
+    report["min_area_span"] = float(args.min_area_span)
+    report["max_count_ratio"] = float(
+        getattr(args, "max_count_ratio", DEFAULT_MAX_COUNT_RATIO)
+    )
+    report["max_tiny_rate"] = float(
+        getattr(args, "max_tiny_rate", DEFAULT_MAX_TINY_RATE)
+    )
+    report["note"] = (
+        "Zoom measure only. Do not use Qwen --zooms to fill COCO-S/M/L "
+        "until verdict=PASS. Copy-paste remains the size fill. PASS now "
+        "includes count/tiny/extra-class gates and required --bridges."
+    )
+    text = json.dumps(report, indent=2)
+    print(text)
+    if args.out is not None:
+        out = Path(args.out)
+        assert_not_shared_datasets(out, what="--out")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text + "\n", encoding="utf-8")
+        log(f"wrote {out}")
+    return 0 if report.get("verdict") == "PASS" else 1
+
+
+def cmd_label_audit(args: argparse.Namespace) -> int:
+    """Offline audit of staging COCO label quality → data/exports/."""
+    from lib.label_audit import audit_staging_coco
+    from lib.synonyms import load_bridge_packs, parse_bridges_arg
+    from workspace_paths import assert_not_shared_datasets
+
+    staging = Path(args.staging)
+    assert_not_shared_datasets(staging, what="staging")
+    coco_json = staging
+    meta: dict = {}
+    if staging.is_dir():
+        for cand in (
+            staging / "_annotations.coco.json",
+            staging / "coco" / "_annotations.coco.json",
+        ):
+            if cand.is_file():
+                coco_json = cand
+                break
+        meta_path = staging / "run_meta.json"
+        if not meta_path.is_file():
+            meta_path = staging.parent / "run_meta.json"
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not Path(coco_json).is_file():
+        raise SystemExit(f"staging COCO not found under {staging}")
+
+    coco = json.loads(Path(coco_json).read_text(encoding="utf-8"))
+    bridges = getattr(args, "bridges", None) or meta.get("bridges")
+    pack = load_bridge_packs(parse_bridges_arg(bridges) if bridges else None)
+    if not pack.sources and meta.get("bridges"):
+        pack = load_bridge_packs(meta.get("bridges"))
+
+    report = audit_staging_coco(
+        coco,
+        host_class=pack.absence.host_class or None,
+        require_host_containment=list(pack.absence.require_host_containment),
+        mutex_pairs=pack.effective_mutex_pairs(),
+        contain_thr=float(pack.absence.contain_thr),
+    )
+    report["staging"] = str(staging)
+    report["bridges"] = list(pack.sources)
+    out = Path(args.out) if args.out else (
+        REPO / "data" / "exports" / f"label_audit_{staging.name}.json"
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    log(
+        f"label-audit: images={report['n_images']} boxes={report['n_boxes']} "
+        f"nested={report['n_nested']} mutex={report['n_mutex']} "
+        f"orphans={report['n_orphan_attachments']} giant={report['n_giant']} → {out}"
+    )
+    return 0
+
+
 def _add_common_sam3_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--sam3-workflow", type=Path, default=DEFAULT_SAM3_WORKFLOW)
     p.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
@@ -911,9 +1483,19 @@ def _add_common_sam3_args(p: argparse.ArgumentParser) -> None:
         default=0.15,
         help="SAM3 confidence threshold (default 0.15; matches UI/presets)",
     )
+    p.add_argument(
+        "--sam3-max-detections",
+        type=int,
+        default=-1,
+        help="SAM3Grounding max_detections (-1 = unlimited, node default)",
+    )
 
 
 def main() -> int:
+    sa_src = Path("/srv/vythios/shared/projects/gomez/synth_annotations/src")
+    if str(sa_src) not in sys.path:
+        sys.path.insert(0, str(sa_src))
+
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="mode", required=True)
 
@@ -947,9 +1529,10 @@ def main() -> int:
         action="append",
         default=None,
         help=(
-            "Optional bridge pack name/path (repeatable or comma-separated). "
+            "Bridge pack name/path (repeatable or comma-separated). "
             "Short names resolve under tools/synth_dataset/bridges/ "
-            "(e.g. --bridges ppe). Without this, class names are used as SAM3 phrases "
+            "(e.g. --bridges ppe). Required when the ontology overlaps a pack. "
+            "Without this, class names are used as SAM3 phrases "
             "(plus ontology aliases[] when present)."
         ),
     )
@@ -968,8 +1551,88 @@ def main() -> int:
         help=argparse.SUPPRESS,  # legacy no-op (absence is off by default)
     )
     p_coco.add_argument("--workflow", type=Path, default=DEFAULT_WORKFLOW)
-    p_coco.add_argument("--angles", default=DEFAULT_ANGLES)
-    p_coco.add_argument("--seed", type=int, default=1000)
+    p_coco.add_argument(
+        "--angles",
+        default=DEFAULT_ANGLES,
+        help=(
+            "Yaw list (e.g. 0,90,180) or 'random' (default). Random = "
+            "stratified jitter over 360° × --n-views, not a closed lattice."
+        ),
+    )
+    p_coco.add_argument(
+        "--n-views",
+        type=int,
+        default=DEFAULT_N_VIEWS,
+        help="View count when --angles is random (default 5). Ignored for a yaw list.",
+    )
+    p_coco.add_argument(
+        "--zooms",
+        default=None,
+        help=(
+            "Closed LoRA-token grid (0=wide, 5=medium, 8=close) × --angles. "
+            "Measure-only. Omit (default) to sample [2, 8] per view, far-biased "
+            "for smaller subjects, never wide; retries lerp toward 5. "
+            "Does not fill COCO-S/M/L."
+        ),
+    )
+    p_coco.add_argument(
+        "--vertical-angles",
+        default=None,
+        help=(
+            "Closed pitch list (degrees), cartesian with --angles × --zooms. "
+            "Omit (default) to sample CCTV pitch in [-22, 8]; retries lerp to 0."
+        ),
+    )
+    p_coco.add_argument(
+        "--seed",
+        type=int,
+        default=1000,
+        help="RNG seed for per-cell sampler seeds (not the raw KSampler value)",
+    )
+    p_coco.add_argument(
+        "--looks",
+        default=None,
+        help=(
+            "Optional illumination phrases for the Qwen text encoder: "
+            "random | overcast,sodium,fluorescent,dusk,haze. Identity lock "
+            "is in the phrase. Off by default. Judge retries drop the look."
+        ),
+    )
+    p_coco.add_argument(
+        "--photometric",
+        dest="photometric",
+        action="store_true",
+        default=True,
+        help="Photometric jitter after a kept view (default on; after SAM3/judge).",
+    )
+    p_coco.add_argument(
+        "--no-photometric",
+        dest="photometric",
+        action="store_false",
+        help="Disable photometric jitter on kept Qwen views.",
+    )
+    p_coco.add_argument(
+        "--no-judge",
+        action="store_true",
+        help="Disable per-view judge + retry (batch generate then annotate)",
+    )
+    p_coco.add_argument(
+        "--max-retries",
+        type=int,
+        default=2,
+        help="Retries per camera cell with a new seed when judge fails (default 2)",
+    )
+    p_coco.add_argument(
+        "--name",
+        default=None,
+        help="Sandbox dataset under data/datasets/ (train dump for judge counts)",
+    )
+    p_coco.add_argument(
+        "--train",
+        type=Path,
+        default=None,
+        help="Train COCO JSON/dir for judge seed counts (alt to --name)",
+    )
     _add_common_sam3_args(p_coco)
     p_coco.set_defaults(func=cmd_coco)
 
@@ -1093,12 +1756,6 @@ def main() -> int:
         help="Roboflow dir, Isaac train dir, or COCO/_annotations.json",
     )
     p_audit.add_argument(
-        "--coco-size-threshold",
-        type=int,
-        default=8,
-        help="Min count per class×COCO-S/M/L bin (default: 8)",
-    )
-    p_audit.add_argument(
         "--rel-size-threshold",
         type=int,
         default=0,
@@ -1128,9 +1785,8 @@ def main() -> int:
         "--target",
         action="append",
         default=[],
-        help="Target cell clase:S|M|L|all (repeatable). Default: coco_size + class_images gaps.",
+        help="Target cell clase:S|M|L|all (repeatable). Default: class_images gaps.",
     )
-    p_cmp.add_argument("--coco-size-threshold", type=int, default=8)
     p_cmp.add_argument("--rel-size-threshold", type=int, default=0)
     p_cmp.add_argument("--ignore-class", action="append", default=[])
     p_cmp.add_argument("--collateral-max", type=int, default=8)
@@ -1149,6 +1805,99 @@ def main() -> int:
     _add_balance_flags(p_cmp)
     p_cmp.add_argument("--out", type=Path, default=None)
     p_cmp.set_defaults(func=cmd_compare_audit)
+
+    p_mz = sub.add_parser(
+        "measure-zoom",
+        help=(
+            "Score train seed boxes vs staging wide/medium/close views "
+            "(COCO JSON; optional luma). Exit 0 on majority PASS."
+        ),
+    )
+    mz_src = p_mz.add_mutually_exclusive_group(required=True)
+    mz_src.add_argument("--name", help="Sandbox dataset name under data/datasets/")
+    mz_src.add_argument(
+        "--train",
+        type=Path,
+        help="Train split dir or _annotations.coco.json under data/",
+    )
+    p_mz.add_argument(
+        "--staging",
+        type=Path,
+        nargs="+",
+        required=True,
+        help=(
+            "One or more staging run dirs (…/coco or run root with "
+            "coco/_annotations.coco.json + run_meta.json) or COCO JSON paths"
+        ),
+    )
+    p_mz.add_argument(
+        "--clase",
+        required=True,
+        help="Positive class name to score (not no-vest / no-helmet)",
+    )
+    p_mz.add_argument(
+        "--seed-file",
+        default=None,
+        help="Train image file_name for the seed (default: run_meta.source_image basename)",
+    )
+    p_mz.add_argument(
+        "--images-dir",
+        type=Path,
+        default=None,
+        help="Optional images dir for near-black luma drop (default: <run>/images)",
+    )
+    p_mz.add_argument(
+        "--min-area-span",
+        type=float,
+        default=1.15,
+        help="Fail flat area order when max/min median area < this (default 1.15)",
+    )
+    p_mz.add_argument(
+        "--max-count-ratio",
+        type=float,
+        default=2.0,
+        help="Fail when a positive seed class count exceeds this × the seed (default 2.0)",
+    )
+    p_mz.add_argument(
+        "--max-tiny-rate",
+        type=float,
+        default=0.5,
+        help=(
+            "Fail when a view adds boxes and more than this fraction of the "
+            "scored class is COCO-S while the seed is M/L (default 0.5)"
+        ),
+    )
+    p_mz.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Write report JSON under data/exports/",
+    )
+    p_mz.set_defaults(func=cmd_measure_zoom)
+
+    p_la = sub.add_parser(
+        "label-audit",
+        help="Offline staging label quality report → data/exports/ (no GPU)",
+    )
+    p_la.add_argument(
+        "--staging",
+        type=Path,
+        required=True,
+        help="Staging run dir or COCO JSON",
+    )
+    p_la.add_argument(
+        "--bridges",
+        action="append",
+        default=None,
+        help="Bridge pack(s) for host/mutex rules (else from run_meta)",
+    )
+    p_la.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output JSON under data/exports/",
+    )
+    p_la.set_defaults(func=cmd_label_audit)
 
     p_bal = sub.add_parser(
         "balance",
@@ -1177,7 +1926,6 @@ def main() -> int:
         help="Attempt staging generation loop (still never promote)",
     )
     p_bal.add_argument("--max-iteraciones", type=int, default=3)
-    p_bal.add_argument("--coco-size-threshold", type=int, default=8)
     p_bal.add_argument("--rel-size-threshold", type=int, default=0)
     p_bal.add_argument(
         "--class-balance-ratio",

@@ -40,7 +40,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Sandbox dataset name → data/datasets/<name>/train",
     )
-    p.add_argument("--coco-size-threshold", type=int, default=8)
     p.add_argument(
         "--class-balance-ratio",
         type=float,
@@ -80,7 +79,6 @@ def main(argv: list[str] | None = None) -> int:
 
         report = audit_path(
             path,
-            coco_size_threshold=args.coco_size_threshold,
             rel_size_threshold=args.rel_size_threshold,
             class_balance_ratio=args.class_balance_ratio,
             ignore_classes=args.ignore_class or None,

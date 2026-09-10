@@ -35,7 +35,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Staging coco/ dirs or JSON under data/synth_runs",
     )
     p.add_argument("--target", action="append", default=[], help="clase:S|M|L|all (repeatable)")
-    p.add_argument("--coco-size-threshold", type=int, default=8)
     p.add_argument("--rel-size-threshold", type=int, default=0)
     p.add_argument(
         "--class-balance-ratio",
@@ -72,7 +71,6 @@ def main(argv: list[str] | None = None) -> int:
         report = compare_audit_paths(
             args.train,
             args.staging,
-            coco_size_threshold=args.coco_size_threshold,
             rel_size_threshold=args.rel_size_threshold,
             ignore_classes=args.ignore_class or None,
             targets=args.target or None,

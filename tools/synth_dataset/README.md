@@ -88,7 +88,8 @@ Outputs under `/srv/vythios/shared/comfy/output/synth_runs/<run_id>/` (except `r
 
 | Subcommand | Role |
 |---|---|
-| `coco` | Seed → Qwen multiangle → SAM3 → YOLO → staging COCO |
+| `coco` | Seed → Qwen multiangle (± optional `--zooms`) → SAM3 → YOLO → staging COCO |
+| `measure-zoom` | Score seed vs wide/medium/close staging (COCO); no fill until PASS |
 | `label` | Image(s) → SAM3 → YOLO → staging COCO |
 | `validate` | COCO / Roboflow validate via `synth_annotations` |
 | `render` | Isaac smoke handoff → `$ISAAC_DATA_ROOT` |
@@ -113,14 +114,14 @@ Full flags: [`CLI.md`](CLI.md).
 
 ## Generation + labeling
 
-### Smoke: 5 angles + SAM3 → COCO
+### Smoke: random CCTV poses + SAM3 → COCO
 
 ```bash
 ./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py coco \
   --image /srv/vythios/shared/comfy/input/YOUR_SEED.png \
   --source-coco tools/synth_dataset/ontologies/construction_ppe.json \
   --bridges ppe --complete-absence \
-  --angles 0,72,144,216,288
+  --out-root data/synth_runs
 ```
 
 `--source-coco` is **required**. Optional `--bridges` / `--complete-absence` for packs under `bridges/`.
@@ -140,8 +141,7 @@ Full flags: [`CLI.md`](CLI.md).
   --image-list data/exports/<name>_seeds_person_S.txt \
   --source-coco tools/synth_dataset/ontologies/construction_ppe.json \
   --bridges ppe --complete-absence \
-  --out-root data/synth_runs \
-  --angles 0,72,144,216,288
+  --out-root data/synth_runs
 ```
 
 One path per line; each seed gets its own `run_id`. Seed lists for the Grok loop come from Lightly `pick_seeds.py` with `--coco` / `--out-dir` under `data/`. Operator guide: `/srv/vythios/shared/projects/lightly-studio/README.md` (seed loop). Staging for that loop: `--out-root data/synth_runs` — it does not write `datasets/raw/`.
@@ -152,7 +152,7 @@ One path per line; each seed gets its own `run_id`. Seed lists for the Grok loop
 ./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py label \
   --image /srv/vythios/shared/comfy/input/rebar_bundle_test.png \
   --classes "steel bar" \
-  --sam3-confidence 0.2
+  --sam3-confidence 0.15
 ```
 
 - `--classes a,b,c` — each name is the SAM3 text prompt (identity).
@@ -262,4 +262,4 @@ Staging-only loop: audit coverage → plan engines → dry-run by default (no GP
   --source-coco tools/synth_dataset/ontologies/construction_rebar.json
 ```
 
-Routing (see `plan_balance.py`): brick/M + USD → Isaac `cctv_high`; COCO-S fills → Isaac `cctv_far` (not Qwen yaw); Qwen multiangle is appearance-only and does **not** move bbox scale.
+Routing (see `plan_balance.py`): brick/M + USD → Isaac `cctv_high`; COCO-S fills → Isaac `cctv_far` (not Qwen yaw). Qwen multiangle is appearance-only (stratified-random yaw, CCTV pitch, far-biased zoom in [2, 8], never wide). `--zooms 0,5,8` is a LoRA-token probe for measurement; do **not** use it to fill COCO-S/M/L — copy-paste remains the size fill.

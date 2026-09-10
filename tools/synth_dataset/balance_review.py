@@ -24,8 +24,8 @@ if str(SA_SRC) not in sys.path:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
-            "Write class-balance review JSON (P0 size bins, P1 variable presence, "
-            "hosted_by). Does not write train or datasets/raw/."
+            "Write class-balance review JSON (P0 variable presence, bbox size "
+            "order S→M→L for sources). Does not write train or datasets/raw/."
         )
     )
     p.add_argument(
@@ -40,7 +40,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Sandbox dataset name → data/datasets/<name>/train",
     )
-    p.add_argument("--coco-size-threshold", type=int, default=8)
     p.add_argument(
         "--class-balance-ratio",
         type=float,
@@ -89,7 +88,6 @@ def main(argv: list[str] | None = None) -> int:
 
         report = audit_path(
             path,
-            coco_size_threshold=args.coco_size_threshold,
             rel_size_threshold=args.rel_size_threshold,
             class_balance_ratio=args.class_balance_ratio,
             ignore_classes=args.ignore_class or None,

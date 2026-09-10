@@ -21,7 +21,18 @@ if _SYNTH_NODE.is_dir() and str(_SYNTH_NODE) not in sys.path:
     sys.path.insert(0, str(_SYNTH_NODE))
 
 from lib.comfy_load import resolve_load_image_name  # noqa: E402
-from lib.complete_labels import complete_absence_labels  # noqa: E402
+from lib.complete_labels import (  # noqa: E402
+    _containment_xyxy,
+    _cxcywh_to_xyxy,
+    _parse_detect_line,
+    complete_absence_labels,
+)
+from lib.host_crop import (  # noqa: E402
+    host_boxes_largest_first,
+    map_yolo_crop_to_full,
+    pad_clamp_xyxy,
+    yolo_to_xyxy_px,
+)
 from lib.synonyms import (  # noqa: E402
     BridgePack,
     ontology_aliases,
@@ -97,12 +108,17 @@ def annotate_images_comfy(
     comfy_output: Path,
     workflow: Path = DEFAULT_SAM3_WORKFLOW,
     confidence: float = 0.2,
+    max_detections: int = -1,
     label_rel_prefix: str | None = None,
     allow_identity: bool = True,
     complete_absence: bool = False,
     bridge_pack: BridgePack | None = None,
-) -> Path:
-    """Queue SAM3Grounding per image × class phrase; write YOLO under yolo_root."""
+) -> tuple[Path, dict[str, dict]]:
+    """Queue SAM3Grounding per image × class phrase; write YOLO under yolo_root.
+
+    Returns ``(yolo_root, per_image_stats)`` where stats come from
+    ``complete_absence_labels`` (n_dropped / n_invented / flagged).
+    """
     pack = bridge_pack or BridgePack()
     aliases = ontology_aliases(source_coco)
     ontology = ontology_class_list(source_coco, pack)
@@ -132,6 +148,13 @@ def annotate_images_comfy(
     gnd_id = nodes["SAM3Grounding"]
     save_id = nodes["SaveYOLOLabels"]
     vis_id = nodes.get("SaveImage")
+    sam3_load_id = nodes.get("LoadSAM3Model")
+    if sam3_load_id is not None:
+        # Node widgets are checkpoint, precision, compile (older graphs
+        # stored precision/compile only and map to the wrong slots).
+        prompt[sam3_load_id]["inputs"]["checkpoint"] = "sam3.safetensors"
+        prompt[sam3_load_id]["inputs"]["precision"] = "auto"
+        prompt[sam3_load_id]["inputs"]["compile"] = False
 
     # Relative path under Comfy output/ that SaveYOLOLabels writes into.
     # CLI later copies into yolo_root if needed; prefer writing directly under
@@ -142,6 +165,7 @@ def annotate_images_comfy(
 
     comfy_input = Path(comfy_input)
     comfy_output = Path(comfy_output)
+    per_image_stats: dict[str, dict] = {}
 
     for img_path in image_paths:
         img_path = Path(img_path)
@@ -161,29 +185,151 @@ def annotate_images_comfy(
             label_host.unlink()
 
         print(f"SAM3Grounding annotate: {img_path.name} ← {in_name}", flush=True)
-        for i, phrase in enumerate(phrases):
+
+        def _max_det_for(ont: str) -> int:
+            det = int(max_detections)
+            if (
+                pack.absence.host_class
+                and ont == pack.absence.host_class
+                and pack.absence.host_max_detections is not None
+            ):
+                det = int(pack.absence.host_max_detections)
+            return det
+
+        def _queue_phrase(
+            phrase: str,
+            *,
+            load_name: str,
+            prefix: str,
+            vis_stem: str,
+        ) -> None:
             ont = phrase_to_ont.get(phrase)
             if ont is None or ont not in name_to_id:
-                continue
+                return
             cid = name_to_id[ont]
-            prompt[load_id]["inputs"]["image"] = in_name
+            prompt[load_id]["inputs"]["image"] = load_name
             prompt[gnd_id]["inputs"]["text_prompt"] = phrase
             prompt[gnd_id]["inputs"]["confidence_threshold"] = float(confidence)
+            prompt[gnd_id]["inputs"]["max_detections"] = _max_det_for(ont)
             prompt[save_id]["inputs"]["class_id"] = int(cid)
-            prompt[save_id]["inputs"]["filename_prefix"] = label_prefix
+            prompt[save_id]["inputs"]["filename_prefix"] = prefix
             prompt[save_id]["inputs"]["append"] = True
             prompt[save_id]["inputs"]["min_score"] = 0.0
             if vis_id is not None:
                 prompt[vis_id]["inputs"]["filename_prefix"] = (
-                    f"{label_rel_prefix.rsplit('/labels', 1)[0]}/sam3_vis/{stem}_{ont}"
+                    f"{label_rel_prefix.rsplit('/labels', 1)[0]}/sam3_vis/{vis_stem}_{ont}"
                 )
-            t0 = time.time()
             res = run_prompt(prompt, timeout=600)
             print(
-                f"  [{i+1}/{len(phrases)}] {ont!r} via {phrase!r} "
-                f"in {res['total_s']}s",
+                f"  {ont!r} via {phrase!r} in {res['total_s']}s",
                 flush=True,
             )
+
+        host_name = pack.absence.host_class or ""
+        att_onts = set(pack.absence.require_host_containment) | set(
+            pack.absence.ensure_host_for
+        )
+        att_onts.discard(host_name)
+        att_onts -= set(pack.skip_sam3)
+        do_crop = bool(
+            pack.absence.host_crop_attachments and host_name and host_name in name_to_id
+        )
+        host_phrases = [ph for ph in phrases if phrase_to_ont.get(ph) == host_name]
+        att_phrases = [ph for ph in phrases if phrase_to_ont.get(ph) in att_onts]
+        other_phrases = [
+            ph for ph in phrases if ph not in host_phrases and ph not in att_phrases
+        ]
+
+        if do_crop:
+            for ph in host_phrases + other_phrases:
+                _queue_phrase(ph, load_name=in_name, prefix=label_prefix, vis_stem=stem)
+            raw_lines: list[str] = []
+            if label_host.is_file():
+                raw_lines = [
+                    ln.strip()
+                    for ln in label_host.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+            host_id = name_to_id[host_name]
+            hosts = [
+                p[1:]
+                for ln in raw_lines
+                if (p := _parse_detect_line(ln)) is not None and p[0] == host_id
+            ]
+            max_hosts = int(pack.absence.host_max_detections or 8)
+            hosts = host_boxes_largest_first(hosts, max_n=max_hosts)
+            mapped: list[str] = list(raw_lines)
+            if hosts and att_phrases:
+                crop_root = yolo_root / "_host_crops"
+                crop_root.mkdir(parents=True, exist_ok=True)
+                with Image.open(dest_img) as im:
+                    full_w, full_h = im.size
+                    rgb = im.convert("RGB")
+                    for hi, hb in enumerate(hosts):
+                        x0, y0, x1, y1 = pad_clamp_xyxy(
+                            *yolo_to_xyxy_px(*hb, full_w, full_h),
+                            full_w,
+                            full_h,
+                        )
+                        crop_path = crop_root / f"{stem}__h{hi}.png"
+                        rgb.crop((x0, y0, x1, y1)).save(crop_path)
+                        crop_in = resolve_load_image_name(
+                            crop_path,
+                            comfy_input=comfy_input,
+                            comfy_output=comfy_output,
+                        )
+                        crop_prefix = f"{label_rel_prefix.rstrip('/')}/{stem}__h{hi}"
+                        crop_txt = comfy_output / f"{crop_prefix}.txt"
+                        if crop_txt.is_file():
+                            crop_txt.unlink()
+                        print(
+                            f"  host-crop {hi+1}/{len(hosts)} "
+                            f"{x1-x0}x{y1-y0}px ← {crop_path.name}",
+                            flush=True,
+                        )
+                        for ph in att_phrases:
+                            _queue_phrase(
+                                ph,
+                                load_name=crop_in,
+                                prefix=crop_prefix,
+                                vis_stem=f"{stem}__h{hi}",
+                            )
+                        if crop_txt.is_file():
+                            for ln in crop_txt.read_text(encoding="utf-8").splitlines():
+                                p = _parse_detect_line(ln.strip())
+                                if p is None:
+                                    continue
+                                ncx, ncy, nw, nh = map_yolo_crop_to_full(
+                                    p[1], p[2], p[3], p[4],
+                                    (x0, y0, x1, y1),
+                                    full_w,
+                                    full_h,
+                                )
+                                hxy = _cxcywh_to_xyxy(*hb)
+                                axy = _cxcywh_to_xyxy(ncx, ncy, nw, nh)
+                                if _containment_xyxy(axy, hxy) < 0.4:
+                                    continue
+                                mapped.append(
+                                    f"{p[0]} {ncx:.6f} {ncy:.6f} {nw:.6f} {nh:.6f}"
+                                )
+                shutil.rmtree(crop_root, ignore_errors=True)
+            elif att_phrases:
+                print("  host-crop: no hosts; attachments on full frame", flush=True)
+                for ph in att_phrases:
+                    _queue_phrase(ph, load_name=in_name, prefix=label_prefix, vis_stem=stem)
+                mapped = []
+                if label_host.is_file():
+                    mapped = [
+                        ln.strip()
+                        for ln in label_host.read_text(encoding="utf-8").splitlines()
+                        if ln.strip()
+                    ]
+            if mapped:
+                label_host.parent.mkdir(parents=True, exist_ok=True)
+                label_host.write_text("\n".join(mapped) + "\n", encoding="utf-8")
+        else:
+            for ph in phrases:
+                _queue_phrase(ph, load_name=in_name, prefix=label_prefix, vis_stem=stem)
 
         # Post-process: complete absence labels into yolo_root labels
         yolo_label = labels_dir / f"{stem}.txt"
@@ -191,12 +337,21 @@ def annotate_images_comfy(
         if label_host.is_file():
             lines = [ln.strip() for ln in label_host.read_text(encoding="utf-8").splitlines() if ln.strip()]
         if complete_absence:
-            lines = complete_absence_labels(lines, ontology, pack)
+            lines, abs_stats = complete_absence_labels(lines, ontology, pack)
+        else:
+            abs_stats = {"n_dropped": 0, "n_invented": 0, "n_hosts_pruned": 0, "flagged": False}
+        per_image_stats[stem] = abs_stats
         yolo_label.write_text(
             ("\n".join(lines) + ("\n" if lines else "")),
             encoding="utf-8",
         )
-        print(f"  wrote {len(lines)} boxes → {yolo_label}", flush=True)
+        print(
+            f"  wrote {len(lines)} boxes → {yolo_label} "
+            f"(dropped={abs_stats['n_dropped']} invented={abs_stats['n_invented']} "
+            f"pruned={abs_stats.get('n_hosts_pruned', 0)} "
+            f"flagged={abs_stats['flagged']})",
+            flush=True,
+        )
 
     meta = {
         "ontology": ontology,
@@ -204,6 +359,7 @@ def annotate_images_comfy(
         "bridged": bridged,
         "phrase_to_ontology": phrase_to_ont,
         "confidence": confidence,
+        "max_detections": int(max_detections),
         "n_images": len(image_paths),
         "labeler": "comfyui_sam3_dgx_spark",
         "workflow": str(workflow),
@@ -211,11 +367,13 @@ def annotate_images_comfy(
         "complete_absence": complete_absence,
         "bridge_sources": list(pack.sources),
         "skip_sam3": sorted(pack.skip_sam3),
+        "host_crop_attachments": bool(pack.absence.host_crop_attachments),
+        "per_image_stats": per_image_stats,
     }
     (yolo_root / "annotate_meta.json").write_text(
         json.dumps(meta, indent=2) + "\n", encoding="utf-8"
     )
-    return yolo_root
+    return yolo_root, per_image_stats
 
 
 def _build_masks_prompt(
@@ -230,7 +388,11 @@ def _build_masks_prompt(
         "1": {"class_type": "LoadImage", "inputs": {"image": image_name}},
         "2": {
             "class_type": "LoadSAM3Model",
-            "inputs": {"precision": "auto", "compile": False},
+            "inputs": {
+                "checkpoint": "sam3.safetensors",
+                "precision": "auto",
+                "compile": False,
+            },
         },
         "3": {
             "class_type": "SAM3Grounding",

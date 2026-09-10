@@ -37,3 +37,7 @@ data/synth_runs/**
 !data/synth_runs/.gitkeep
 !data/README.md
 data/*.zip
+
+# Local pytest/tooling venvs under tools/
+tools/**/.venv*/
+tools/**/.venv_p0/

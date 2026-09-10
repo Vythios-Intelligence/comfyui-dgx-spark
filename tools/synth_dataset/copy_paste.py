@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fill class×COCO-size gaps by pasting real instance crops onto other train photos.
+"""Fill rare-class image gaps by pasting real instance crops onto other train photos.
 
 The paste rectangle is the new box (no SAM3). Staging only: writes under
 data/synth_runs. Never writes train or datasets/raw/. Never reads shared/datasets.
@@ -37,7 +37,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description=(
             "Copy-paste real COCO crops onto other train images to fill "
-            "class×S/M/L and rare-class image gaps. Does not write train or datasets/raw/."
+            "rare-class image gaps. Does not write train or datasets/raw."
         )
     )
     p.add_argument(
@@ -52,7 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--target",
         action="append",
         default=[],
-        help="clase:S|M|L|all (repeatable). Default: coco_size + class_images gaps from audit.",
+        help="clase:S|M|L|all (repeatable). Default: class_images gaps. Sources ranked S then M then L.",
     )
     p.add_argument(
         "--label-mode",
@@ -67,7 +67,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Pastes per target cell (default: audit faltan, capped by --max-per-gap).",
     )
     p.add_argument("--max-per-gap", type=int, default=5)
-    p.add_argument("--coco-size-threshold", type=int, default=8)
+    p.add_argument(
+        "--grow-target",
+        type=int,
+        default=None,
+        help=(
+            "Paste until each target class has this many images (n_images). "
+            "Ignores --max-per-gap. If no --target, uses variable classes below "
+            "that count. For small-dump expansion; omit to fill audit faltan only."
+        ),
+    )
+    p.add_argument(
+        "--photometric",
+        dest="photometric",
+        action="store_true",
+        default=True,
+        help="CCTV photometric jitter after paste (default on; boxes unchanged).",
+    )
+    p.add_argument(
+        "--no-photometric",
+        dest="photometric",
+        action="store_false",
+        help="Disable photometric jitter.",
+    )
     p.add_argument(
         "--class-balance-ratio",
         type=float,
@@ -152,6 +174,75 @@ def _paste_xy_min_overlap(
     return best
 
 
+def _name_token(run_id: str) -> str:
+    raw = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in str(run_id).strip())
+    return (raw or "run")[:48]
+
+
+def resolve_paste_targets(
+    *,
+    explicit: list[str],
+    fill: list[dict[str, Any]],
+    report: dict[str, Any],
+    grow_target: int | None,
+) -> list[tuple[str, str]]:
+    """``--target`` or audit gaps; ``--grow-target`` also lists variable classes below N."""
+    from synth_annotations.compare_audit import parse_target_cell
+
+    if explicit:
+        return [parse_target_cell(t) for t in explicit]
+    parsed = [
+        (str(g["clase"]), str(g["bin"]).upper())
+        for g in fill
+    ]
+    if grow_target is None:
+        return parsed
+    seen = {(c.casefold(), b) for c, b in parsed}
+    cov = report.get("coverage") or {}
+    cb = report.get("class_balance") or {}
+    variable = list(cb.get("variable") or [])
+    n = max(int(grow_target), 1)
+    for name in variable:
+        have = int((cov.get(name) or {}).get("n_images") or 0)
+        if have >= n:
+            continue
+        key = (name.casefold(), "ALL")
+        if key in seen:
+            continue
+        parsed.append((name, "ALL"))
+        seen.add(key)
+    return parsed
+
+
+def counts_per_target(
+    parsed: list[tuple[str, str]],
+    *,
+    fill: list[dict[str, Any]],
+    report: dict[str, Any],
+    per_gap: int | None,
+    max_per_gap: int,
+    grow_target: int | None,
+) -> list[int]:
+    gap_by = {
+        (str(g["clase"]).casefold(), str(g["bin"]).upper()): int(g.get("faltan") or 0)
+        for g in fill
+    }
+    cov = report.get("coverage") or {}
+    cap = max(int(max_per_gap), 1)
+    n_per: list[int] = []
+    for clase, bin_name in parsed:
+        if grow_target is not None:
+            have = int((cov.get(clase) or {}).get("n_images") or 0)
+            n_per.append(max(0, int(grow_target) - have))
+            continue
+        if per_gap is not None:
+            n_per.append(min(max(int(per_gap), 0), cap))
+        else:
+            faltan = gap_by.get((clase.casefold(), bin_name), 1)
+            n_per.append(min(max(faltan, 1), cap))
+    return n_per
+
+
 def copy_paste_dataset(
     coco: dict[str, Any],
     images_dir: Path,
@@ -166,6 +257,8 @@ def copy_paste_dataset(
     host_rate: float | None = None,
     mutex_rate: float | None = None,
     host_overlap_max: float | None = None,
+    name_token: str | None = None,
+    photometric: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return (staging_coco, stats). Does not write files."""
     from synth_annotations.audit import classify_coco_size
@@ -349,12 +442,10 @@ def copy_paste_dataset(
             buckets: dict[str, list] = {"S": [], "M": [], "L": []}
             for item in cut:
                 buckets.setdefault(item["size_bin"], []).append(item)
-            interleaved: list = []
-            while any(buckets.values()):
-                for b in ("S", "M", "L"):
-                    if buckets[b]:
-                        interleaved.append(buckets[b].pop(0))
-            return interleaved
+            ordered: list = []
+            for b in ("S", "M", "L"):
+                ordered.extend(buckets.get(b) or [])
+            return ordered
         return cut
 
     instances: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -367,10 +458,12 @@ def copy_paste_dataset(
 
     out_images: list[dict[str, Any]] = []
     out_anns: list[dict[str, Any]] = []
+    pastes: list[dict[str, str]] = []
     next_im = 1
     next_ann = 1
     cells: list[dict[str, Any]] = []
     skipped = 0
+    token = _name_token(name_token or "run")
 
     for (clase, bin_name), want in zip(parsed, n_per_target):
         srcs = instances.get((clase, bin_name)) or []
@@ -404,6 +497,7 @@ def copy_paste_dataset(
                     else 1,
                     collateral_score(i),
                     0 if i not in used_dests else 1,
+                    rng.random(),
                     i,
                 )
             )
@@ -453,15 +547,33 @@ def copy_paste_dataset(
                     continue
                 px, py = xy
                 dest.paste(crop, (px, py))
-                token = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in clase)
-                file_name = f"paste_{next_im:04d}_{token}_{bin_name}.jpg"
+                if photometric:
+                    from lib.photometric import apply_photometric
+
+                    dest = apply_photometric(dest, rng.randrange(1, 2**31 - 2))
+                clase_slug = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in clase)
+                file_name = f"paste_{token}_{next_im:04d}_{clase_slug}_{bin_name}.jpg"
+                src_fn = Path(str(src["image"].get("file_name") or "")).name
+                dest_fn = Path(str(bg_im.get("file_name") or "")).name
                 out_images.append(
                     {
                         "id": next_im,
                         "file_name": file_name,
                         "width": dest.width,
                         "height": dest.height,
+                        "synth_source": src_fn,
+                        "synth_dest": dest_fn,
+                        "photometric": bool(photometric),
                         "_pil": dest,
+                    }
+                )
+                pastes.append(
+                    {
+                        "image": file_name,
+                        "source": src_fn,
+                        "dest": dest_fn,
+                        "clase": clase,
+                        "bin": bin_name,
                     }
                 )
                 if label_mode == "scene":
@@ -470,6 +582,7 @@ def copy_paste_dataset(
                         if name is None or is_ignored_class(name, ignore_classes):
                             continue
                         na = deepcopy(old)
+                        na.pop("segmentation", None)
                         na["id"] = next_ann
                         na["image_id"] = next_im
                         out_anns.append(na)
@@ -530,6 +643,7 @@ def copy_paste_dataset(
         "n_skipped": skipped,
         "n_skipped_no_host": n_skipped_no_host,
         "cells": cells,
+        "pastes": pastes,
         "_pils": out_images,
     }
     return staging, stats
@@ -560,6 +674,13 @@ def write_staging(
         im.pop("_pil", None)
     coco_path = coco_dir / "_annotations.coco.json"
     coco_path.write_text(json.dumps(staging, indent=2) + "\n", encoding="utf-8")
+    from synth_annotations.validate import validate_coco
+
+    errors = validate_coco(staging, images_dir=coco_dir, require_annotations=True)
+    if errors:
+        raise ValueError(
+            "staging validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
+        )
     if visualize and staging.get("images"):
         from lib.coco_visualize import visualize_coco_boxes
 
@@ -592,47 +713,42 @@ def main(argv: list[str] | None = None) -> int:
 
         from synth_annotations.audit import audit_path
         from synth_annotations.balance import balance_kwargs_from_ns
-        from synth_annotations.compare_audit import parse_target_cell
+        from synth_annotations.compare_audit import fill_gaps
 
         bal = balance_kwargs_from_ns(args)
         report = audit_path(
             json_path,
-            coco_size_threshold=args.coco_size_threshold,
             rel_size_threshold=0,
             class_balance_ratio=args.class_balance_ratio,
             ignore_classes=args.ignore_class or None,
             **bal,
         )
-        if args.target:
-            parsed = [parse_target_cell(t) for t in args.target]
-        else:
-            parsed = [
-                (str(g["clase"]), str(g["bin"]).upper())
-                for g in report.get("gaps") or []
-                if g.get("eje") in ("coco_size", "class_images")
-                and not is_ignored_class(str(g.get("clase") or ""), args.ignore_class)
-            ]
+        fill = fill_gaps(report, ignore_classes=args.ignore_class)
+        parsed = resolve_paste_targets(
+            explicit=list(args.target or []),
+            fill=fill,
+            report=report,
+            grow_target=args.grow_target,
+        )
         if not parsed:
-            print("ERROR: no targets (no --target and no fill gaps)", file=sys.stderr)
+            print("ERROR: no targets (no --target, no fill gaps, no --grow-target)", file=sys.stderr)
             return 1
-
-        n_per: list[int] = []
-        gap_by = {
-            (str(g["clase"]).casefold(), str(g["bin"]).upper()): int(g.get("faltan") or 0)
-            for g in report.get("gaps") or []
-            if g.get("eje") in ("coco_size", "class_images")
-        }
-        cap = max(int(args.max_per_gap), 1)
-        for clase, bin_name in parsed:
-            if args.per_gap is not None:
-                n_per.append(min(max(int(args.per_gap), 0), cap))
-            else:
-                faltan = gap_by.get((clase.casefold(), bin_name), 1)
-                n_per.append(min(max(faltan, 1), cap))
+        n_per = counts_per_target(
+            parsed,
+            fill=fill,
+            report=report,
+            per_gap=args.per_gap,
+            max_per_gap=int(args.max_per_gap),
+            grow_target=args.grow_target,
+        )
+        if all(n <= 0 for n in n_per):
+            print("ERROR: nothing to paste (already at --grow-target / zero per-gap)", file=sys.stderr)
+            return 1
 
         coco = json.loads(json_path.read_text(encoding="utf-8"))
         import random
 
+        run_id = args.run_id or datetime.now(timezone.utc).strftime("cpaste_%Y%m%d_%H%M%S")
         rng = random.Random(int(args.seed))
         staging, stats = copy_paste_dataset(
             coco,
@@ -647,8 +763,9 @@ def main(argv: list[str] | None = None) -> int:
             host_rate=bal["host_rate"],
             mutex_rate=bal["mutex_rate"],
             host_overlap_max=bal["host_overlap_max"],
+            name_token=_name_token(run_id),
+            photometric=bool(args.photometric),
         )
-        run_id = args.run_id or datetime.now(timezone.utc).strftime("cpaste_%Y%m%d_%H%M%S")
         out_run = out_root / run_id
         assert_not_shared_datasets(out_run, what="run")
         written = write_staging(staging, stats, out_run, visualize=args.visualize)
@@ -662,7 +779,10 @@ def main(argv: list[str] | None = None) -> int:
             "n_annotations": written["n_annotations"],
             "n_skipped": written["n_skipped"],
             "cells": written["cells"],
+            "pastes": written.get("pastes") or [],
             "coco": written["coco"],
+            "photometric": bool(args.photometric),
+            "grow_target": args.grow_target,
             "merge_train": False,
         }
         man = out_run / "copy_paste_manifest.json"

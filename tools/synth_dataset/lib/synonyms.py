@@ -17,29 +17,76 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 BRIDGES_DIR = HERE.parent / "bridges"
 
+# Legacy list ``ensure_person_for`` → copy_anchor (no anthropometry in code).
+_COPY_ANCHOR_GEOM: dict[str, Any] = {
+    "scale_w": 1.0,
+    "scale_h": 1.0,
+    "shift_y": 0.0,
+    "shift_ref": "old_h",
+    "box_from": "copy_anchor",
+}
+
+
+@dataclass
+class HostGeom:
+    """How to invent a host box from an attachment (or scale an absence box)."""
+
+    scale_w: float = 1.0
+    scale_h: float = 1.0
+    shift_y: float = 0.0
+    shift_ref: str = "old_h"  # "old_h" | "new_h"
+    box_from: str = "scale_anchor"  # or "copy_anchor"
+
 
 @dataclass
 class AbsenceInferRule:
     """Infer an absence class when an anchor lacks a presence class.
 
-    Example (PPE): for each ``person`` without overlapping ``vest``,
-    invent a ``no-vest`` torso box. SAM3 cannot detect negative labels.
+    Example (PPE): for each host without overlapping ``vest``, invent a
+    ``no-vest`` box. SAM3 cannot detect negative labels.
     """
 
     anchor: str
     presence: str
     absence: str
-    box_from: str = "torso_from_anchor"  # or "copy_anchor"
+    box_from: str = "scale_anchor"
+    scale_w: float = 0.85
+    scale_h: float = 0.55
+    shift_y: float = -0.12
+    shift_ref: str = "old_h"
 
 
 @dataclass
 class AbsenceRules:
-    """Post-SAM3 label completion for classes the detector cannot see."""
+    """Post-SAM3 label completion for classes the detector cannot see.
 
-    iou_thr: float = 0.05
-    ensure_person_for: list[str] = field(default_factory=list)
-    person_class: str = "person"
+    Empty ``host_class`` → no host invention / orphan filter (object-agnostic).
+    """
+
+    contain_thr: float = 0.6
+    host_class: str = ""
+    max_invented_hosts_per_image: int = 3
+    max_bare_hosts_per_image: int = 3
+    host_nms_iou: float = 0.5
+    host_max_detections: int | None = None
+    host_crop_attachments: bool = False
+    require_host_containment: list[str] = field(default_factory=list)
+    ensure_host_for: dict[str, HostGeom] = field(default_factory=dict)
+    mutex_pairs: list[tuple[str, str]] = field(default_factory=list)
     infer_absence: list[AbsenceInferRule] = field(default_factory=list)
+
+    # Back-compat aliases (read by call sites during transition)
+    @property
+    def iou_thr(self) -> float:
+        return self.contain_thr
+
+    @property
+    def person_class(self) -> str:
+        return self.host_class
+
+    @property
+    def ensure_person_for(self) -> list[str]:
+        return list(self.ensure_host_for.keys())
 
 
 @dataclass
@@ -52,30 +99,148 @@ class BridgePack:
     absence: AbsenceRules = field(default_factory=AbsenceRules)
     sources: list[str] = field(default_factory=list)
 
+    def absence_class_names(self) -> set[str]:
+        """Classes the detector cannot see (skip_sam3 ∪ infer_absence.absence)."""
+        out: set[str] = set(self.skip_sam3)
+        for rule in self.absence.infer_absence:
+            if rule.absence:
+                out.add(rule.absence)
+        return out
+
+    def effective_mutex_pairs(self) -> list[tuple[str, str]]:
+        """Explicit mutex_pairs plus (presence, absence) from infer rules."""
+        seen: set[tuple[str, str]] = set()
+        out: list[tuple[str, str]] = []
+        for a, b in self.absence.mutex_pairs:
+            key = (a, b) if a <= b else (b, a)
+            if key not in seen:
+                seen.add(key)
+                out.append((a, b))
+        for rule in self.absence.infer_absence:
+            if not rule.presence or not rule.absence:
+                continue
+            key = (
+                (rule.presence, rule.absence)
+                if rule.presence <= rule.absence
+                else (rule.absence, rule.presence)
+            )
+            if key not in seen:
+                seen.add(key)
+                out.append((rule.presence, rule.absence))
+        return out
+
     def merge(self, other: "BridgePack") -> "BridgePack":
         self.root_ignore |= other.root_ignore
         self.bridges.update(other.bridges)
         self.skip_sam3 |= other.skip_sam3
-        if other.absence.ensure_person_for:
-            # de-dupe preserve order
-            seen = set(self.absence.ensure_person_for)
-            for n in other.absence.ensure_person_for:
-                if n not in seen:
-                    self.absence.ensure_person_for.append(n)
-                    seen.add(n)
-        if other.absence.infer_absence:
-            self.absence.infer_absence.extend(other.absence.infer_absence)
-        if other.absence.iou_thr != 0.05:
-            self.absence.iou_thr = other.absence.iou_thr
-        if other.absence.person_class != "person":
-            self.absence.person_class = other.absence.person_class
+        oa = other.absence
+        sa = self.absence
+        if oa.host_class:
+            sa.host_class = oa.host_class
+        if oa.contain_thr != 0.6:
+            sa.contain_thr = oa.contain_thr
+        if oa.max_invented_hosts_per_image != 3:
+            sa.max_invented_hosts_per_image = oa.max_invented_hosts_per_image
+        if oa.max_bare_hosts_per_image != 3:
+            sa.max_bare_hosts_per_image = oa.max_bare_hosts_per_image
+        if oa.host_nms_iou != 0.5:
+            sa.host_nms_iou = oa.host_nms_iou
+        if oa.host_max_detections is not None:
+            sa.host_max_detections = oa.host_max_detections
+        if oa.host_crop_attachments:
+            sa.host_crop_attachments = True
+        for n in oa.require_host_containment:
+            if n not in sa.require_host_containment:
+                sa.require_host_containment.append(n)
+        sa.ensure_host_for.update(oa.ensure_host_for)
+        for pair in oa.mutex_pairs:
+            if pair not in sa.mutex_pairs and (pair[1], pair[0]) not in sa.mutex_pairs:
+                sa.mutex_pairs.append(pair)
+        if oa.infer_absence:
+            sa.infer_absence.extend(oa.infer_absence)
         self.sources.extend(other.sources)
         return self
+
+
+def _parse_geom(raw: dict[str, Any] | None, *, defaults: HostGeom | None = None) -> HostGeom:
+    d = defaults or HostGeom()
+    if not raw:
+        return HostGeom(
+            scale_w=d.scale_w,
+            scale_h=d.scale_h,
+            shift_y=d.shift_y,
+            shift_ref=d.shift_ref,
+            box_from=d.box_from,
+        )
+    return HostGeom(
+        scale_w=float(raw.get("scale_w", d.scale_w)),
+        scale_h=float(raw.get("scale_h", d.scale_h)),
+        shift_y=float(raw.get("shift_y", d.shift_y)),
+        shift_ref=str(raw.get("shift_ref") or d.shift_ref),
+        box_from=str(raw.get("box_from") or d.box_from),
+    )
+
+
+def _parse_ensure_host_for(raw: Any) -> dict[str, HostGeom]:
+    """Accept map {name: geom} or legacy list [name, ...] → copy_anchor."""
+    out: dict[str, HostGeom] = {}
+    if raw is None:
+        return out
+    if isinstance(raw, list):
+        for item in raw:
+            name = str(item).strip()
+            if name:
+                out[name] = HostGeom(**_COPY_ANCHOR_GEOM)
+        return out
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            name = str(k).strip()
+            if not name:
+                continue
+            if isinstance(v, dict):
+                out[name] = _parse_geom(v)
+            else:
+                out[name] = HostGeom(**_COPY_ANCHOR_GEOM)
+    return out
 
 
 def _parse_absence(raw: dict[str, Any] | None) -> AbsenceRules:
     if not raw:
         return AbsenceRules()
+
+    # host_class: only if key present (person_class alias only if key present)
+    host_class = ""
+    if "host_class" in raw:
+        host_class = str(raw.get("host_class") or "").strip()
+    elif "person_class" in raw:
+        host_class = str(raw.get("person_class") or "").strip()
+
+    contain_thr = 0.6
+    if "contain_thr" in raw:
+        contain_thr = float(raw["contain_thr"])
+    elif "iou_thr" in raw:
+        # Legacy IoU threshold was 0.05; map to containment default unless
+        # caller already migrated. Prefer contain_thr when both present.
+        contain_thr = 0.6
+
+    ensure_raw = raw.get("ensure_host_for")
+    if ensure_raw is None and "ensure_person_for" in raw:
+        ensure_raw = raw.get("ensure_person_for")
+    ensure_host_for = _parse_ensure_host_for(ensure_raw)
+
+    require = [
+        str(x).strip()
+        for x in (raw.get("require_host_containment") or [])
+        if str(x).strip()
+    ]
+
+    mutex: list[tuple[str, str]] = []
+    for item in raw.get("mutex_pairs") or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            a, b = str(item[0]).strip(), str(item[1]).strip()
+            if a and b:
+                mutex.append((a, b))
+
     infer: list[AbsenceInferRule] = []
     for item in raw.get("infer_absence") or []:
         if not isinstance(item, dict):
@@ -85,20 +250,62 @@ def _parse_absence(raw: dict[str, Any] | None) -> AbsenceRules:
         absence = str(item.get("absence") or "").strip()
         if not (anchor and presence and absence):
             continue
-        infer.append(
-            AbsenceInferRule(
-                anchor=anchor,
-                presence=presence,
-                absence=absence,
-                box_from=str(item.get("box_from") or "torso_from_anchor"),
+        box_from = str(item.get("box_from") or "scale_anchor")
+        # Preset: torso_from_anchor → legacy torso scales
+        if box_from == "torso_from_anchor":
+            infer.append(
+                AbsenceInferRule(
+                    anchor=anchor,
+                    presence=presence,
+                    absence=absence,
+                    box_from="scale_anchor",
+                    scale_w=float(item.get("scale_w", 0.85)),
+                    scale_h=float(item.get("scale_h", 0.55)),
+                    shift_y=float(item.get("shift_y", -0.12)),
+                    shift_ref=str(item.get("shift_ref") or "old_h"),
+                )
             )
-        )
+        elif box_from == "copy_anchor":
+            infer.append(
+                AbsenceInferRule(
+                    anchor=anchor,
+                    presence=presence,
+                    absence=absence,
+                    box_from="copy_anchor",
+                    scale_w=1.0,
+                    scale_h=1.0,
+                    shift_y=0.0,
+                    shift_ref="old_h",
+                )
+            )
+        else:
+            infer.append(
+                AbsenceInferRule(
+                    anchor=anchor,
+                    presence=presence,
+                    absence=absence,
+                    box_from="scale_anchor",
+                    scale_w=float(item.get("scale_w", 0.85)),
+                    scale_h=float(item.get("scale_h", 0.55)),
+                    shift_y=float(item.get("shift_y", -0.12)),
+                    shift_ref=str(item.get("shift_ref") or "old_h"),
+                )
+            )
+
+    host_max_det = raw.get("host_max_detections")
     return AbsenceRules(
-        iou_thr=float(raw.get("iou_thr", 0.05)),
-        ensure_person_for=[
-            str(x).strip() for x in (raw.get("ensure_person_for") or []) if str(x).strip()
-        ],
-        person_class=str(raw.get("person_class") or "person").strip() or "person",
+        contain_thr=contain_thr,
+        host_class=host_class,
+        max_invented_hosts_per_image=int(
+            raw.get("max_invented_hosts_per_image", 3)
+        ),
+        max_bare_hosts_per_image=int(raw.get("max_bare_hosts_per_image", 3)),
+        host_nms_iou=float(raw.get("host_nms_iou", 0.5)),
+        host_max_detections=int(host_max_det) if host_max_det is not None else None,
+        host_crop_attachments=bool(raw.get("host_crop_attachments", False)),
+        require_host_containment=require,
+        ensure_host_for=ensure_host_for,
+        mutex_pairs=mutex,
         infer_absence=infer,
     )
 

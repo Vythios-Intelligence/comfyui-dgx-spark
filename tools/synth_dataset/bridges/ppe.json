@@ -12,15 +12,30 @@
   },
   "skip_sam3": ["no-vest"],
   "absence_rules": {
-    "iou_thr": 0.05,
-    "person_class": "person",
-    "ensure_person_for": ["no-helmet", "helmet", "vest", "no-vest"],
+    "contain_thr": 0.6,
+    "host_class": "person",
+    "max_invented_hosts_per_image": 3,
+    "max_bare_hosts_per_image": 3,
+    "host_nms_iou": 0.5,
+    "host_max_detections": 8,
+    "host_crop_attachments": true,
+    "require_host_containment": ["helmet", "no-helmet", "vest"],
+    "ensure_host_for": {
+      "helmet": {"scale_w": 2.2, "scale_h": 6.0, "shift_y": 0.28, "shift_ref": "new_h"},
+      "no-helmet": {"scale_w": 2.2, "scale_h": 6.0, "shift_y": 0.28, "shift_ref": "new_h"},
+      "vest": {"scale_w": 1.15, "scale_h": 1.9, "shift_y": 0.15, "shift_ref": "new_h"}
+    },
+    "mutex_pairs": [["helmet", "no-helmet"], ["vest", "no-vest"]],
     "infer_absence": [
       {
         "anchor": "person",
         "presence": "vest",
         "absence": "no-vest",
-        "box_from": "torso_from_anchor"
+        "box_from": "scale_anchor",
+        "scale_w": 0.85,
+        "scale_h": 0.55,
+        "shift_y": -0.12,
+        "shift_ref": "old_h"
       }
     ]
   }

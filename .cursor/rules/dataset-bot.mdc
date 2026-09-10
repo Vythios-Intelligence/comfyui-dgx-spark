@@ -33,8 +33,8 @@ This checkout is the Grok bot surface. The dump to augment lives in **this repo�
 - `--dest`, `--coco`, `--out`, `--out-dir`, `--out-root` always under this repo’s `data/`
 - `coco` **must** pass `--out-root data/synth_runs`. Omitting it writes `/srv/vythios/shared/comfy/output/synth_runs`
 - `--source-coco` = in-repo SAM3 ontology (`tools/synth_dataset/ontologies/`), not the client train JSON
-- Qwen does not change bbox scale. Absence classes: `match_recipe.py` then `--bridges` only if a pack matches the dump
-- Fill gaps = class×S/M/L (`< 8` boxes) **and** class_images among **variable** classes (coverage peel; scene defaults never get `clase:all`). Instance host crop; dest fit or downscale ≤ 1. Boxes not equalized. Omit `--target`; do not hardcode class names
+- Qwen does not change bbox scale (random CCTV yaw/pitch + far-biased zoom is appearance; copy-paste fills real S). Photometric jitter after labels is default; `--looks` is opt-in only. Absence classes: `match_recipe.py` then `--bridges` only if a pack matches the dump
+- Fill gaps = `class_images` among **variable** classes (coverage peel; scene defaults never get `clase:all`). Then prefer small bboxes (S→M→L) as sources — not a box-count floor. No `--coco-size-threshold`. Instance host crop; dest fit or downscale ≤ 1. Boxes not equalized. Omit `--target`; do not hardcode class names
 
 ## Missing dump
 

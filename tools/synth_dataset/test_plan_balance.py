@@ -39,7 +39,9 @@ def test_brick_m_routes_to_isaac_cctv_high():
     assert act["params"]["VIEWS"] == "cctv_high"
     assert act["params"]["usd"] == "brick_standard"
     assert act["engine"] != "qwen_multiangle"
-    assert any("NOT control zoom" in n or "does NOT control" in n for n in act["notes"])
+    assert any(
+        "does NOT equalize COCO-S/M/L size" in n or "NOT equalize" in n for n in act["notes"]
+    )
 
 
 def test_only_s_with_usd_uses_isaac_far_not_qwen():
@@ -74,7 +76,10 @@ def test_missing_class_with_seeds_uses_qwen_appearance_note():
     plan = plan_balance(report, usd_available={}, seed_images_available={"widget"})
     act = plan["actions"][0]
     assert act["engine"] == "qwen_multiangle"
-    assert any("NOT move scale" in n or "does NOT move scale" in n for n in act["notes"])
+    assert any(
+        "does NOT move scale" in n or "NOT move scale" in n for n in act["notes"]
+    )
+    assert any("far-biased zoom" in n or "[2,8]" in n for n in act["notes"])
 
 
 def test_missing_no_usd_no_seeds_t2i():

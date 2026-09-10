@@ -1,7 +1,10 @@
 """Dry-run planner: class × bbox-size gaps → generation actions.
 
 Staging only. Never promote/merge into train.
-Qwen multiangle only patches yaw+seed — it does NOT control zoom/bbox size.
+
+Qwen multiangle samples stratified yaw, CCTV pitch, and far-biased zoom in
+[2, 8] for appearance. That does NOT equalize COCO-S/M/L bbox sizes — size
+fill remains copy-paste / Isaac standoff.
 """
 
 from __future__ import annotations
@@ -15,11 +18,35 @@ COCO_BIN_TO_VIEW = {
     "L": "cctv_end",   # closer framing → larger boxes
 }
 
-ABSENCE_CLASSES = frozenset({"no-vest", "no-helmet", "no_vest", "no_helmet"})
-
 DEFAULT_USD = {
     "brick": "brick_standard",
 }
+
+
+def _absence_classes_from_bridges() -> set[str]:
+    """Union of skip_sam3 ∪ infer_absence.absence across shipped packs."""
+    try:
+        from lib.synonyms import BRIDGES_DIR, load_bridge_pack
+    except ImportError:
+        return set()
+    out: set[str] = set()
+    if not BRIDGES_DIR.is_dir():
+        return out
+    for path in BRIDGES_DIR.glob("*.json"):
+        try:
+            pack = load_bridge_pack(path)
+        except Exception:  # noqa: BLE001
+            continue
+        out |= pack.absence_class_names()
+    return out
+
+
+def _is_absence_gap(clase: str, absence_classes: set[str] | None = None) -> bool:
+    abs_set = absence_classes if absence_classes is not None else _absence_classes_from_bridges()
+    if not abs_set:
+        return False
+    fold = {c.casefold().replace("_", "-") for c in abs_set}
+    return clase.casefold().replace("_", "-") in fold
 
 
 def _usd_for(clase: str, usd_available: dict[str, str] | set[str] | None) -> str | None:
@@ -78,7 +105,19 @@ def plan_balance(
         usd_available = dict(DEFAULT_USD)
     seed_images_available = set(seed_images_available or ())
 
-    gaps = list(audit_report.get("gaps") or [])
+    raw_gaps = list(audit_report.get("gaps") or [])
+    _bin_rank = {"ALL": -1, "S": 0, "M": 1, "L": 2}
+    gaps = sorted(
+        raw_gaps,
+        key=lambda g: (
+            0 if g.get("eje") == "class_images" else 1,
+            _bin_rank.get(str(g.get("bin") or "").upper(), 9),
+            int(g.get("tienen") or 0),
+            -int(g.get("faltan") or 0),
+            str(g.get("clase") or ""),
+            str(g.get("bin") or ""),
+        ),
+    )
     coverage = audit_report.get("coverage") or {}
     actions: list[dict[str, Any]] = []
 
@@ -96,8 +135,8 @@ def plan_balance(
             "faltan": faltan,
         }
 
-        # Absence / PPE negative labels
-        if clase in ABSENCE_CLASSES or clase.replace("_", "-") in {"no-vest", "no-helmet"}:
+        # Absence labels filled only via bridge pack completion (skip_sam3)
+        if _is_absence_gap(clase):
             actions.append(
                 {
                     "gap": gap_obj,
@@ -137,7 +176,8 @@ def plan_balance(
                     "engine": "isaac",
                     "reason": (
                         f"bbox size gap {clase}/{bin_name} with USD {usd} "
-                        f"→ Isaac view {view} (standoff); Qwen yaw cannot move scale"
+                        f"→ Isaac view {view} (standoff); Qwen appearance zoom "
+                        f"does not equalize COCO size"
                     ),
                     "params": {
                         "usd": usd,
@@ -148,7 +188,7 @@ def plan_balance(
                         "object_class": clase,
                     },
                     "notes": [
-                        "Qwen multiangle only patches yaw+seed; it does NOT control zoom/size",
+                        "Qwen samples yaw/pitch/zoom for appearance; does NOT equalize COCO-S/M/L size",
                         "More yaw angles of a large seed ≠ fill COCO-S",
                         f"S→cctv_far, M→cctv_high, L→cctv_end (chose {view})",
                         "Staging only; merge_train=false",
@@ -192,9 +232,9 @@ def plan_balance(
                         "seed_images": True,
                     },
                     "notes": [
-                        "Qwen multiangle changes appearance (yaw+seed) only",
-                        "Explicit: does NOT move scale / bbox size",
-                        "Do not use Qwen yaw to fill COCO-S size gaps",
+                        "Qwen samples stratified yaw + CCTV pitch + far-biased zoom [2,8] for appearance",
+                        "Explicit: zoom appearance does NOT move scale / bbox size (copy-paste / Isaac)",
+                        "Do not use Qwen yaw/zoom to fill COCO-S size gaps",
                         "Staging only; merge_train=false",
                     ],
                 }
@@ -217,7 +257,7 @@ def plan_balance(
                         "object_class": clase,
                     },
                     "notes": [
-                        "Qwen multiangle does NOT control zoom/size",
+                        "Qwen appearance zoom does NOT equalize bbox size (copy-paste / Isaac for scale)",
                         "Staging only; merge_train=false",
                     ],
                 }

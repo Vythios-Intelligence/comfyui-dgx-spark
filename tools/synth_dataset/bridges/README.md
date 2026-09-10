@@ -26,15 +26,25 @@ Repeat `--bridges` or pass comma-separated names to merge packs.
   },
   "skip_sam3": ["no-vest"],
   "absence_rules": {
-    "iou_thr": 0.05,
-    "person_class": "person",
-    "ensure_person_for": ["helmet", "vest", "no-vest"],
+    "contain_thr": 0.6,
+    "host_class": "person",
+    "max_invented_hosts_per_image": 3,
+    "require_host_containment": ["helmet", "vest"],
+    "ensure_host_for": {
+      "helmet": {"scale_w": 2.2, "scale_h": 6.0, "shift_y": 0.28, "shift_ref": "new_h"},
+      "vest": {"scale_w": 1.15, "scale_h": 1.9, "shift_y": 0.15, "shift_ref": "new_h"}
+    },
+    "mutex_pairs": [["helmet", "no-helmet"], ["vest", "no-vest"]],
     "infer_absence": [
       {
         "anchor": "person",
         "presence": "vest",
         "absence": "no-vest",
-        "box_from": "torso_from_anchor"
+        "box_from": "scale_anchor",
+        "scale_w": 0.85,
+        "scale_h": 0.55,
+        "shift_y": -0.12,
+        "shift_ref": "old_h"
       }
     ]
   }
@@ -45,13 +55,24 @@ Repeat `--bridges` or pass comma-separated names to merge packs.
 |---|---|
 | `bridges` | ontology name → SAM3 text prompt |
 | `skip_sam3` | classes never sent to SAM3 (filled only by absence rules) |
-| `absence_rules.ensure_person_for` | invent a person box overlapping these detections |
+| `absence_rules.host_class` | host / container class (empty → no host filter) |
+| `absence_rules.require_host_containment` | drop attachments not contained in a host |
+| `absence_rules.max_bare_hosts_per_image` | if more hosts lack any attachment, drop all bare hosts |
+| `absence_rules.host_nms_iou` | NMS overlapping/nested hosts (prefer more attachments, then tighter box) |
+| `absence_rules.host_max_detections` | SAM3 `max_detections` only for `host_class` (optional) |
+| `absence_rules.host_crop_attachments` | run attachment phrases on padded host crops, not the full frame |
+| `absence_rules.ensure_host_for` | invent a host from these attachments (geom per class) |
 | `absence_rules.infer_absence` | if `anchor` lacks `presence`, invent `absence` box |
-| `box_from` | `torso_from_anchor` (default) or `copy_anchor` |
+| `box_from` | `scale_anchor` (default), `copy_anchor`, or legacy `torso_from_anchor` |
+| `shift_ref` | `old_h` (shift by original height) or `new_h` (shift by scaled height) |
 
-`--complete-absence` is **opt-in** and requires a pack that defines `absence_rules`.
-Use this for negative labels SAM3 cannot detect (e.g. `no-vest`). Add new
-exception packs here without changing core code.
+Legacy aliases still parse: `person_class` → `host_class`, `ensure_person_for`
+(list) → `ensure_host_for` with `copy_anchor` per entry, `iou_thr` ignored in
+favour of `contain_thr` (default 0.6).
+
+`--complete-absence` is **opt-in** and requires a pack that defines host /
+`infer_absence` rules. Use this for negative labels SAM3 cannot detect
+(e.g. `no-vest`). Add new exception packs here without changing core code.
 
 ## Shipped packs
 

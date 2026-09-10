@@ -93,7 +93,7 @@ cd /srv/vythios/shared/projects/gomez/comfyui-dgx-spark
 ### `coco` — multiangle + SAM3 + staging COCO
 
 1. Copy seed → Comfy input.
-2. For each `--angles` value: run Qwen multiangle; save views under `run_dir/images/`.
+2. For each camera cell (default: stratified-random yaw × sampled pitch/zoom): run Qwen multiangle; save views under `run_dir/images/`.
 3. SAM3 label each view → YOLO.
 4. Export staging COCO + visualizations (**no** train merge).
 
@@ -102,10 +102,40 @@ cd /srv/vythios/shared/projects/gomez/comfyui-dgx-spark
   --image /srv/vythios/shared/comfy/input/YOUR_SEED.png \
   --source-coco tools/synth_dataset/ontologies/construction_ppe.json \
   --bridges ppe --complete-absence \
-  --angles 0,72,144,216,288
+  --out-root data/synth_runs
 ```
 
+Default camera is a CCTV pose sampler (`--seed` RNG): `--n-views` yaws jittered over 360° (not `0,72,144…`), pitch Uniform[-22, 8], zoom in [2, 8] far-biased (never wide). Judge retries lerp zoom→5 and pitch→0. Photometric jitter is applied **after** SAM3/judge on kept views (`--no-photometric` to disable). `--looks random` is opt-in illumination text only; retries drop the look. `--zooms 0,5,8` and `--angles 0,72,…` are closed lattices for `measure-zoom` only. Do **not** use Qwen zoom to fill COCO-S/M/L; copy-paste remains the size fill.
+
+**Looks acceptance (GPU, not CI):** with Comfy up, run 1–2 seeds twice under `data/synth_runs` — once without `--looks`, once with `--looks sodium` (or `random`) and judge on. Compare `run_meta.json` / judge tallies (`n_invented`, `count_explode` or equivalent reject reasons). Keep looks only if invent/explode do not rise vs the no-looks baseline. Never write under `/srv/vythios/shared/datasets` or promote to `raw/`.
+
+**Smoke GPU (coco → validate, not CI):** Comfy must be up. One seed under `data/synth_runs`; done when `validate` exits 0. Wrapper: `tools/synth_dataset/scripts/smoke_coco_validate.sh`.
+
+```bash
+# Comfy up. 1 seed, out under data/synth_runs (sandbox).
+./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py coco \
+  --image <seed.png> \
+  --source-coco tools/synth_dataset/ontologies/<ontology>.json \
+  --out-root data/synth_runs --run-id smoke_p2
+./venv/bin/python tools/synth_dataset/run_multiangle_coco.py validate \
+  data/synth_runs/smoke_p2/coco/_annotations.coco.json
+```
+
+Do not touch `datasets/raw/` or `/srv/vythios/shared/datasets`.
+
 Batch seeds: `--image-list` (one path per line; one `run_id` per seed). For the Grok loop, build the list with Lightly `pick_seeds.py --coco data/datasets/<name>/train --out-dir data/exports`. `--source-coco` is the SAM3 ontology of generated views, not the train JSON. **Always** pass `--out-root data/synth_runs`.
+
+### `measure-zoom` — score seed vs wide/medium/close staging
+
+Scores train seed boxes against staging views named `angle_*_zoom_{0|5|8}_*` (COCO may prefix `synth_`; luma resolves either name). PASS = strict majority of seeds with class alive, medium in the same COCO bin as the seed, non-flat `área(wide) < medium < close`, host-class counts within `[seed/r, seed*r]` (`--max-count-ratio`), other positive classes ≤ ceiling, no extra positive classes, and no COCO-S fragment majority on views that add boxes. Absence classes come from the bridge pack (`skip_sam3` ∪ `infer_absence`), not a hardcoded list. Runs whose ontology overlaps a bridge pack FAIL if `run_meta.bridges` is empty (or `--complete-absence` was skipped when the pack needs it). Near-black luma or missing class drops that view. Does not promote; does not change size routing.
+
+```bash
+./venv/bin/python tools/synth_dataset/measure_zoom.py \
+  --name construction_safety_candidate_v2 \
+  --clase person \
+  --staging data/synth_runs/<run_id>/coco \
+  --out data/exports/construction_safety_candidate_v2_zoom_measure.json
+```
 
 ### `label` — SAM3 only → YOLO → staging COCO
 
@@ -113,7 +143,7 @@ Batch seeds: `--image-list` (one path per line; one `run_id` per seed). For the 
 ./venv/bin/python -u tools/synth_dataset/run_multiangle_coco.py label \
   --image /srv/vythios/shared/comfy/input/rebar_bundle_test.png \
   --classes "steel bar" \
-  --sam3-confidence 0.2
+  --sam3-confidence 0.15
 ```
 
 Or ontology + optional bridge: `--source-coco …/construction_ppe.json --bridges ppe --complete-absence`.
@@ -189,14 +219,14 @@ Dry-union sandbox **train** with `data/synth_runs/<run>/coco`. Categories match 
   data/synth_runs/<run_id>/coco \
   --out data/exports/<name>_compare.json
 # same: run_multiangle_coco.py compare-audit …
-# optional: --target clase:S|M|L|all (repeatable). Default: coco_size + class_images gaps.
+# optional: --target clase:S|M|L|all (repeatable). Default: class_images gaps.
 ```
 
-Exit 0 if the target cell improves (boxes for S/M/L, `n_images` for `:all`), the cell stays ≤ threshold + `--target-overshoot` (default 32), no new FAIL cells appear, and off-target **variable** classes do not gain more than `--collateral-max` boxes (default 8). Scene-default dest labels and `implies_on_fill` (host + siblings) are not collateral. `--target-overshoot -1` disables the cap. Majority-class share may rise. Boxes are not equalized.
+Exit 0 if the target cell improves (boxes for S/M/L, `n_images` for `:all`), `:all` stays ≤ presence floor + `--target-overshoot` (default 32; S/M/L have no box-count cap), no new FAIL cells appear, and off-target **variable** classes do not gain more than `--collateral-max` boxes (default 8). Scene-default dest labels and `implies_on_fill` (host + siblings) are not collateral. `--target-overshoot -1` disables the class cap. Majority-class share may rise. Boxes are not equalized.
 
 ## copy-paste
 
-Fill class×S/M/L **and** variable-class image gaps by pasting **this host instance** (not the whole photo) onto other train photos. Cluster = boxes contained in that host; mutex siblings dropped. Dest strictly larger if it exists, otherwise downscale ≤ 1 to fit (never upscale). The paste rectangle is the new box (no SAM3, no Qwen). Staging under `data/synth_runs`. Never writes `raw/`.
+Fill variable-class image gaps by pasting **this host instance** (not the whole photo) onto other train photos. Within a class, sources are S then M then L (small boxes first). Cluster = boxes contained in that host; mutex siblings dropped. Dest strictly larger if it exists, otherwise downscale ≤ 1 to fit (never upscale). The paste rectangle is the new box (no SAM3, no Qwen). Staging under `data/synth_runs`. Never writes `raw/`.
 
 ```bash
 ./venv/bin/python tools/synth_dataset/copy_paste.py --name <name> \
@@ -205,7 +235,7 @@ Fill class×S/M/L **and** variable-class image gaps by pasting **this host insta
   --visualize
 ```
 
-Omit `--target` to fill every `coco_size` and `class_images` audit gap. Optional `--target clase:bin` restricts cells (`clase:all` = any bbox size, interleaved S/M/L). `--label-mode scene` copies background labels + paste (use this if a human may promote). `pasted-only` emits only the new boxes. Then `compare_audit` the run’s `coco/`.
+Omit `--target` to fill every `class_images` audit gap (sources S then M then L). Optional `--target clase:bin` restricts cells (`clase:all` = any bbox size, small first). `--grow-target N` pastes until each target class has N images and ignores `--max-per-gap` (use with `compare_audit --target-overshoot -1`). Photometric jitter is on by default (`--no-photometric` to disable). `--label-mode scene` copies background labels + paste (use this if a human may promote). `pasted-only` emits only the new boxes. Then `compare_audit` the run’s `coco/`.
 
 ## balance
 
