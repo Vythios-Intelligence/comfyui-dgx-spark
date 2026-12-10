@@ -76,7 +76,7 @@ services:
       [
         "sh",
         "-c",
-        "umask 002; pip install -r /workspace/app/tools/video_labeler/requirements.txt && exec /workspace/venv/bin/python /workspace/app/tools/video_labeler/labeler_worker.py",
+        "until curl -fsS http://comfy:8188/object_info >/dev/null; do sleep 5; done; umask 002; pip install -r /workspace/app/tools/video_labeler/requirements.txt && exec /workspace/venv/bin/python /workspace/app/tools/video_labeler/labeler_worker.py",
       ]
     environment:
       COMFY_URL: http://comfy:8188
