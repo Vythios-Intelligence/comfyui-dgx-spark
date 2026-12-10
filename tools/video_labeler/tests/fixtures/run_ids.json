@@ -1,0 +1,14 @@
+[
+  {
+    "video_id": "ec52308f1ebfeafd",
+    "classes": ["person"],
+    "floor": 0.3,
+    "run_id": "sam31-sahi@person@f0.30__comfy-sam31-sahi__i0__ec52308f1ebfeafd"
+  },
+  {
+    "video_id": "abc123",
+    "classes": ["helmet", "person"],
+    "floor": 0.5,
+    "run_id": "sam31-sahi@helmet.person@f0.50__comfy-sam31-sahi__i0__abc123"
+  }
+]

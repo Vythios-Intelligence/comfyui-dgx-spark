@@ -1,0 +1,34 @@
+{
+  "sam3": {
+    "detect_confidence": 0.3,
+    "keep_confidence": 0.5,
+    "max_detections": -1
+  },
+  "sam31": {
+    "detect_confidence": 0.3,
+    "keep_confidence": 0.5,
+    "max_detections": -1
+  },
+  "sahi": {
+    "slice_size": 512,
+    "overlap": 0.2,
+    "include_full": true,
+    "mode": "always"
+  },
+  "classes": {
+    "person": {
+      "prompts": ["person"],
+      "merge": {
+        "type": "GREEDYNMM",
+        "metric": "IOS",
+        "threshold": 0.7,
+        "side_veto": {"out": 0.15, "max_iou": 0.2, "min_length": 0.28},
+        "mask_ios": 0.6,
+        "mask_box": "union"
+      },
+      "votes": 2,
+      "vote_metric": "IOU",
+      "sources": "both"
+    }
+  }
+}

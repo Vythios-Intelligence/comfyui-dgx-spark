@@ -1,8 +1,8 @@
 services:
   comfy:
-    build: .
-    container_name: comfyui
-    user: "${UID}:${GID}"
+    image: ${COMFY_IMAGE:-comfyui-dgx-spark-comfy}
+    container_name: ${COMFY_CONTAINER_NAME:-comfyui}
+    user: "${COMFY_UID:-900}:${COMFY_GID:-1001}"
     shm_size: "${COMFY_SHM_SIZE:-16g}"
     ulimits:
       memlock: -1
@@ -42,7 +42,8 @@ services:
       PIP_CACHE_DIR: /workspace/pip_cache
       PIP_CONSTRAINT: /workspace/constraints.txt
       YOLO_CONFIG_DIR: /workspace/cache/ultralytics
-      COMFY_ASSET_PROFILES: ${COMFY_ASSET_PROFILES:-}
+      COMFY_ASSET_PROFILES: ${COMFY_ASSET_PROFILES:-sam3-segmentation}
+      DISABLE_ALL_CUSTOM_NODES: "true"
       COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ENABLED: ${COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ENABLED:-true}
       COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ALLOWLIST: ${COMFY_CUSTOM_NODE_EXAMPLE_WORKFLOWS_ALLOWLIST:-ComfyUI-WanVideoWrapper,ComfyUI-KJNodes,ComfyUI-WanAnimatePreprocess,ComfyUI-qwenmultiangle,ComfyUI-DGX-Spark-Templates}
       COMFY_PORT: ${COMFY_PORT:-8188}
@@ -62,3 +63,31 @@ services:
     working_dir: /workspace
     tty: true
     stdin_open: true
+
+  labeler:
+    image: ${COMFY_IMAGE:-comfyui-dgx-spark-comfy}
+    container_name: ${COMFY_LABELER_NAME:-comfy-labeler}
+    user: "900:1001"
+    depends_on:
+      comfy:
+        condition: service_healthy
+    working_dir: /workspace/app
+    entrypoint:
+      [
+        "sh",
+        "-c",
+        "umask 002; pip install -r /workspace/app/tools/video_labeler/requirements.txt && exec /workspace/venv/bin/python /workspace/app/tools/video_labeler/labeler_worker.py",
+      ]
+    environment:
+      COMFY_URL: http://comfy:8188
+      COMFY_DATA_ROOT: ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}
+      VYTHIOS_COMFY_JOBS: ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/jobs
+      VYTHIOS_SHARED_RUNS: ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/output/workbench_runs
+      PIP_CONSTRAINT: /workspace/constraints.txt
+    volumes:
+      - ./:/workspace/app:ro
+      - ./venv:/workspace/venv
+      - ./constraints.txt:/workspace/constraints.txt:ro
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/jobs:/srv/vythios/shared/comfy/jobs
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/input:/srv/vythios/shared/comfy/input
+      - ${COMFY_DATA_ROOT:-/srv/vythios/shared/comfy}/output:/srv/vythios/shared/comfy/output

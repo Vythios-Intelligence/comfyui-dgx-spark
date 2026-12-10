@@ -286,5 +286,15 @@ RUN chmod +x /entrypoint.sh /usr/local/bin/bootstrap_comfy_assets.sh
 # Keep this copy near the end to avoid rebuilding heavy layers when cutter changes.
 COPY ["models-cutter", "/workspace/models-cutter"]
 
+# Passwd entry for compose user 900:1001. Numeric user: alone has no name lookup
+# and torch/getpass can crash with KeyError: getpwuid(): uid not found.
+RUN groupadd --system --gid 900 comfy && \
+    useradd --system --uid 900 --gid comfy \
+      --create-home --home-dir /var/lib/comfy \
+      --shell /usr/sbin/nologin \
+      --comment "ComfyUI service" \
+      comfy
+ENV HOME=/var/lib/comfy
+
 ENTRYPOINT ["/entrypoint.sh"]
 LABEL authors="dr-vij"
